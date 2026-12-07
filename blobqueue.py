@@ -22,6 +22,19 @@ characters of ``SHA-256("blobqueue/request-key-v1/" + request_id)`` plus
 original message id, even after that message was acknowledged or while the
 payload service is offline.
 
+Verifiable range reads
+----------------------
+``Mailbox.index_payload(id)`` verifies the complete message against its row
+length/SHA-256 and durably records one SHA-256 per aligned 64 KiB block; the
+index survives reopening and is bound to the message identity.
+``Mailbox.read_ranges(id, ranges)`` then re-reads the current (local or HTTP)
+payload, verifies every touched block against the index and returns the
+requested half-open fragments in call order.  Only touched blocks are fetched
+over HTTP via one batched request; corruption outside the requested blocks
+does not affect the result, while a bad/missing/offline touched block raises
+``UnreadablePayload(id)``.  Unindexed reads raise ``PayloadNotIndexed``.  See
+the methods and README for the full contract.
+
 Disaster recovery
 -----------------
 ``checkpoint(mailbox, archive, after_cut=None)`` takes one consistent metadata
@@ -94,6 +107,26 @@ DELIVERY_CHUNK_SIZE = 64 * 1024
 # 100 000 delivered message files per library.
 MAX_DELIVERIES = 100_000
 
+# Verifiable range reads.  Payloads are divided into aligned 64 KiB blocks
+# numbered from zero (the final block is short when size is not a multiple).
+# index_payload() records one SHA-256 per block only after the complete body
+# has verified against the message row's length/digest; read_ranges() re-reads
+# the current payload and checks every touched block against that durable
+# index before returning any fragment.
+RANGE_BLOCK_SIZE = 64 * 1024
+RANGE_MIN_INTERVALS = 1
+RANGE_MAX_INTERVALS = 16
+RANGE_MAX_TOTAL_BYTES = 1024 * 1024
+# At most 4096 messages that are both still queued and range-indexed.
+MAX_INDEXED_MESSAGES = 4096
+# Local durable index format (the block-digest packing is private to the
+# library; the HTTP batch protocol is negotiated with the upgraded service).
+PAYLOAD_INDEX_FORMAT = "blobqueue-payload-index-v1"
+# Private one-request batched block fetch served by blobservice:
+# GET /blobs/<key>/blocks?indices=<comma-separated sorted block numbers>.
+BLOCKS_HTTP_ROUTE_SUFFIX = "/blocks"
+MAX_BLOCK_INDICES_PER_REQUEST = 4096
+
 _REQUEST_BINDING_PREFIX = "blobqueue/request-key-v1/"
 
 # Schema shared by a live Mailbox and by restore() when it builds a fresh
@@ -127,11 +160,41 @@ SCHEMA_STATEMENTS = (
     "CREATE TABLE IF NOT EXISTS checkpoint_protected ("
     "export_id INTEGER NOT NULL, blob_key TEXT NOT NULL, "
     "PRIMARY KEY (export_id, blob_key))",
+    # On-demand verifiable range index.  One row per message id; the packed
+    # ``blocks`` blob is the concatenation of the SHA-256 digests of the
+    # aligned 64 KiB payload blocks.  A row is inserted/replaced only after a
+    # complete body verification, so a failed (re)build leaves the previous
+    # row - if any - intact.  The row is durable in the queue database and
+    # therefore survives reopening the library.
+    "CREATE TABLE IF NOT EXISTS payload_indexes ("
+    "message_id INTEGER PRIMARY KEY, "
+    "format TEXT NOT NULL, "
+    "block_size INTEGER NOT NULL, "
+    "size INTEGER NOT NULL, "
+    "digest BLOB NOT NULL, "
+    "block_count INTEGER NOT NULL, "
+    "blocks BLOB NOT NULL, "
+    "created_at REAL NOT NULL, "
+    "updated_at REAL NOT NULL)",
 )
 
 
 class UnreadablePayload(OSError):
     """The queue head is referenced but its bytes are missing/corrupt/offline."""
+
+    def __init__(self, message_id):
+        super().__init__(message_id)
+        self.message_id = message_id
+
+
+class PayloadNotIndexed(LookupError):
+    """A message has no usable verifiable range index.
+
+    Raised by :meth:`Mailbox.read_ranges` when ``index_payload`` has never
+    succeeded for the message (a failed first build leaves it unindexed) or
+    the durable index does not match the current message identity.  Subclass
+    of :class:`LookupError`.
+    """
 
     def __init__(self, message_id):
         super().__init__(message_id)
@@ -161,6 +224,41 @@ def validate_request_id(request_id) -> str:
     if not isinstance(request_id, str) or not REQUEST_KEY_RE.fullmatch(request_id):
         raise ValueError("request_id must be 1-64 ASCII alphanumeric characters")
     return request_id
+
+
+def _iter_aligned_blocks(stream, block_size: int = RANGE_BLOCK_SIZE):
+    """Yield fixed-size aligned blocks from a binary stream.
+
+    Reads are issued at ``block_size`` granularity but short reads are
+    accumulated so yielded blocks always start at offsets 0, block_size,
+    2*block_size, ...; the final yield is the short last block (or nothing
+    for an empty payload).
+    """
+    pending = b""
+    while True:
+        chunk = stream.read(block_size - len(pending)) if pending else stream.read(block_size)
+        if not chunk:
+            break
+        pending += chunk
+        while len(pending) >= block_size:
+            yield pending[:block_size]
+            pending = pending[block_size:]
+    if pending:
+        yield pending
+
+
+def _slice_blocks(blocks: dict, start: int, end: int, block_size: int) -> bytes:
+    """Assemble one half-open ``[start, end)`` fragment from verified blocks."""
+    pieces = []
+    position = start
+    while position < end:
+        block_index = position // block_size
+        block_start = block_index * block_size
+        offset = position - block_start
+        take = min(end - position, block_size - offset)
+        pieces.append(blocks[block_index][offset:offset + take])
+        position += take
+    return b"".join(pieces)
 
 
 def _proc_starttime(pid: int):
@@ -562,6 +660,338 @@ class Mailbox:
             if self._head_id() != message_id:
                 continue
             return message_id, data
+
+    # ------------------------------------------------------- verifiable ranges
+
+    def _message_reference(self, message_id):
+        """Return ``(id, file, size, digest)`` for one message or None."""
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT id,file,size,digest FROM messages WHERE id=?",
+                (message_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return (
+            int(row["id"]),
+            row["file"],
+            int(row["size"]),
+            bytes(row["digest"]),
+        )
+
+    def _payload_index_row(self, message_id):
+        with self._connect() as db:
+            return db.execute(
+                "SELECT message_id,format,block_size,size,digest,"
+                "block_count,blocks,created_at,updated_at "
+                "FROM payload_indexes WHERE message_id=?",
+                (message_id,),
+            ).fetchone()
+
+    def _indexed_pending_count(self) -> int:
+        """Number of durable indexes whose message is still queued."""
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT COUNT(*) AS n FROM payload_indexes AS i "
+                "JOIN messages AS m ON m.id = i.message_id"
+            ).fetchone()
+        return int(row["n"])
+
+    def index_payload(self, id):
+        """Build (or rebuild) the verifiable block index for one message.
+
+        The message row's length and SHA-256 are authoritative: the complete
+        current payload is streamed in aligned 64 KiB blocks and every block
+        digest is recorded only after the whole body has verified.  On
+        success the durable index is atomically published and the method
+        returns ``None``; the index stays usable after reopening the database.
+
+        A missing message raises ``KeyError(id)``.  A present message whose
+        complete body cannot be verified (missing, altered, truncated or the
+        service is offline) raises :class:`UnreadablePayload(id)`.  A failed
+        first build leaves the message unindexed; a failed rebuild leaves the
+        previous index untouched.  At most ``MAX_INDEXED_MESSAGES`` queued
+        messages may be indexed at once.
+        """
+        reference = self._message_reference(id)
+        if reference is None:
+            raise KeyError(id)
+        message_id, filename, size, expected_digest = reference
+
+        previous = self._payload_index_row(message_id)
+        if previous is None and self._indexed_pending_count() >= MAX_INDEXED_MESSAGES:
+            raise ValueError(
+                f"at most {MAX_INDEXED_MESSAGES} pending messages may have "
+                "a payload range index"
+            )
+
+        block_digests = []
+        overall = hashlib.sha256()
+        total = 0
+        try:
+            with self.open_payload(message_id) as stream:
+                for block in _iter_aligned_blocks(stream, RANGE_BLOCK_SIZE):
+                    block_digests.append(hashlib.sha256(block).digest())
+                    overall.update(block)
+                    total += len(block)
+        except (OSError, http.client.HTTPException) as error:
+            raise UnreadablePayload(message_id) from error
+
+        expected_block_count = (size + RANGE_BLOCK_SIZE - 1) // RANGE_BLOCK_SIZE
+        if (
+            total != size
+            or overall.digest() != expected_digest
+            or len(block_digests) != expected_block_count
+        ):
+            raise UnreadablePayload(message_id)
+
+        packed = b"".join(block_digests)
+        now = time.time()
+        with self._write_tx() as db:
+            # Authoritative capacity check inside the serialization
+            # transaction; the earlier check only avoids a full body read at
+            # the cap in the single-process caller.
+            if previous is None:
+                live_indexes = db.execute(
+                    "SELECT COUNT(*) AS n FROM payload_indexes AS i "
+                    "JOIN messages AS m ON m.id = i.message_id"
+                ).fetchone()["n"]
+                if int(live_indexes) >= MAX_INDEXED_MESSAGES:
+                    raise ValueError(
+                        f"at most {MAX_INDEXED_MESSAGES} pending messages may "
+                        "have a payload range index"
+                    )
+            # Upsert only after full verification, so a failed rebuild can
+            # never overwrite the old index.
+            db.execute(
+                "INSERT INTO payload_indexes ("
+                "message_id,format,block_size,size,digest,block_count,blocks,"
+                "created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(message_id) DO UPDATE SET "
+                "format=excluded.format, block_size=excluded.block_size, "
+                "size=excluded.size, digest=excluded.digest, "
+                "block_count=excluded.block_count, blocks=excluded.blocks, "
+                "updated_at=excluded.updated_at",
+                (
+                    message_id,
+                    PAYLOAD_INDEX_FORMAT,
+                    RANGE_BLOCK_SIZE,
+                    size,
+                    expected_digest,
+                    expected_block_count,
+                    packed,
+                    now,
+                    now if previous is None else float(previous["created_at"]),
+                ),
+            )
+        return None
+
+    @staticmethod
+    def _validate_ranges(ranges, size: int):
+        """Validate 1-16 half-open intervals against the message size.
+
+        Returns the parsed ``(start, end)`` list in call order.  Every rule
+        violation raises :class:`ValueError`.
+        """
+        if isinstance(ranges, (str, bytes, bytearray)):
+            raise ValueError("ranges must be 1-16 (start, end) pairs")
+        try:
+            raw_ranges = list(ranges)
+        except TypeError as exc:
+            raise ValueError("ranges must be an iterable of (start, end) pairs") from exc
+        if not (RANGE_MIN_INTERVALS <= len(raw_ranges) <= RANGE_MAX_INTERVALS):
+            raise ValueError("ranges must contain between 1 and 16 intervals")
+
+        parsed = []
+        total_bytes = 0
+        for pair in raw_ranges:
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                raise ValueError("each range must be a (start, end) pair")
+            start, end = pair
+            # bool is an int subclass; endpoints must be genuine integers.
+            if (
+                isinstance(start, bool)
+                or isinstance(end, bool)
+                or not isinstance(start, int)
+                or not isinstance(end, int)
+            ):
+                raise ValueError("range endpoints must be integers")
+            if not (0 <= start < end <= size):
+                raise ValueError(
+                    "each range must satisfy 0 <= start < end <= message size"
+                )
+            total_bytes += end - start
+            parsed.append((start, end))
+        if total_bytes > RANGE_MAX_TOTAL_BYTES:
+            raise ValueError("the sum of range lengths must not exceed 1 MiB")
+        return parsed
+
+    def read_ranges(self, id, ranges):
+        """Read verified fragments from one indexed message.
+
+        ``ranges`` is 1-16 half-open ``(start, end)`` intervals with integer
+        endpoints satisfying ``0 <= start < end <= size``; they are returned
+        in call order as a ``tuple[bytes, ...]``.  Overlapping intervals are
+        allowed and the sum of fragment lengths is at most 1 MiB.
+
+        The current payload is read and every aligned 64 KiB block touched by
+        the intervals is checked against the index recorded at
+        :meth:`index_payload` time.  A missing/changed/unverifiable touched
+        block or an offline service raises :class:`UnreadablePayload(id)` and
+        no fragment is returned.  Blocks outside the request are never read
+        and their integrity is irrelevant.  The call never acknowledges the
+        message; a concurrent acknowledgement during the read is treated as
+        happening after it.
+        """
+        reference = self._message_reference(id)
+        if reference is None:
+            raise KeyError(id)
+        message_id, filename, size, expected_digest = reference
+
+        parsed = self._validate_ranges(ranges, size)
+
+        index = self._payload_index_row(message_id)
+        if index is None:
+            raise PayloadNotIndexed(message_id)
+        if (
+            index["format"] != PAYLOAD_INDEX_FORMAT
+            or int(index["block_size"]) != RANGE_BLOCK_SIZE
+            or int(index["size"]) != size
+            or bytes(index["digest"]) != expected_digest
+        ):
+            # The durable index does not describe the current message
+            # identity/format; the caller must (re)build it.
+            raise PayloadNotIndexed(message_id)
+        packed = bytes(index["blocks"])
+        block_count = int(index["block_count"])
+        if len(packed) != block_count * 32:
+            raise PayloadNotIndexed(message_id)
+        block_digests = [packed[i * 32:(i + 1) * 32] for i in range(block_count)]
+
+        # Every aligned block from the block containing each interval's first
+        # byte through the block containing its last byte (end is exclusive, so
+        # the last touched byte is end-1).
+        needed = sorted(
+            {
+                block_index
+                for start, end in parsed
+                for block_index in range(
+                    start // RANGE_BLOCK_SIZE,
+                    (end - 1) // RANGE_BLOCK_SIZE + 1,
+                )
+            }
+        )
+        if any(b < 0 or b >= block_count for b in needed):
+            # Defensive: range validation against the row size makes this
+            # unreachable for a consistent index.
+            raise PayloadNotIndexed(message_id)
+
+        blocks = self._load_verified_blocks(
+            message_id, filename, size, block_digests, needed
+        )
+        return tuple(
+            _slice_blocks(blocks, start, end, RANGE_BLOCK_SIZE)
+            for start, end in parsed
+        )
+
+    def _load_verified_blocks(self, message_id, filename, size, block_digests, needed):
+        """Fetch the current touched blocks and verify each against the index.
+
+        Returns ``{block_index: block_bytes}``.  Every transport, length or
+        digest problem raises :class:`UnreadablePayload(message_id)`; no
+        partial result is returned to the caller.
+        """
+        binding = self._binding_for_blob(filename)
+        if (
+            binding is not None
+            and binding["transport"] == "http"
+            and self.payload_url is not None
+        ):
+            return self._http_verified_blocks(
+                message_id, filename, size, block_digests, needed
+            )
+        return self._local_verified_blocks(
+            message_id, filename, size, block_digests, needed
+        )
+
+    def _local_verified_blocks(
+        self, message_id, filename, size, block_digests, needed
+    ):
+        result = {}
+        try:
+            with (self.blobs / filename).open("rb") as stream:
+                for block_index in needed:
+                    start = block_index * RANGE_BLOCK_SIZE
+                    length = min(RANGE_BLOCK_SIZE, size - start)
+                    stream.seek(start)
+                    data = stream.read(length)
+                    if len(data) != length:
+                        raise UnreadablePayload(message_id)
+                    if hashlib.sha256(data).digest() != block_digests[block_index]:
+                        raise UnreadablePayload(message_id)
+                    result[block_index] = data
+        except UnreadablePayload:
+            raise
+        except OSError as error:
+            raise UnreadablePayload(message_id) from error
+        return result
+
+    def _http_get_blocks(self, key: str, indices) -> bytes:
+        """Fetch several aligned blocks in one batched HTTP request.
+
+        The upgraded service returns the requested block bytes concatenated in
+        the order of ``indices``; block lengths are deterministic from the
+        message size the client already knows, so the response needs no
+        per-block framing and stays within the wire budget.
+        """
+        query = ",".join(str(int(i)) for i in indices)
+        url = (
+            f"{self.payload_url}/blobs/{urllib.parse.quote(key, safe='')}"
+            f"{BLOCKS_HTTP_ROUTE_SUFFIX}?indices={query}"
+        )
+        request = urllib.request.Request(url, method="GET")
+        try:
+            with self._opener.open(request, timeout=None) as response:
+                status = getattr(response, "status", None) or response.getcode()
+                if status != 200:
+                    raise OSError(
+                        f"GET blocks for /blobs/{key} returned HTTP {status}"
+                    )
+                return response.read()
+        except urllib.error.HTTPError as error:
+            raise OSError(
+                f"GET blocks for /blobs/{key} failed with HTTP {error.code}"
+            ) from error
+        except (OSError, http.client.HTTPException) as error:
+            raise OSError(f"batch block download of {key} failed: {error}") from error
+
+    def _http_verified_blocks(
+        self, message_id, filename, size, block_digests, needed
+    ):
+        try:
+            raw = self._http_get_blocks(filename, needed)
+        except OSError as error:
+            raise UnreadablePayload(message_id) from error
+
+        expected_total = sum(
+            min(RANGE_BLOCK_SIZE, size - block_index * RANGE_BLOCK_SIZE)
+            for block_index in needed
+        )
+        if len(raw) != expected_total:
+            raise UnreadablePayload(message_id)
+
+        result = {}
+        offset = 0
+        for block_index in needed:
+            length = min(RANGE_BLOCK_SIZE, size - block_index * RANGE_BLOCK_SIZE)
+            data = raw[offset:offset + length]
+            offset += length
+            if len(data) != length:
+                raise UnreadablePayload(message_id)
+            if hashlib.sha256(data).digest() != block_digests[block_index]:
+                raise UnreadablePayload(message_id)
+            result[block_index] = data
+        return result
 
     def acknowledge(self, message):
         """Delete a queue reference.  Metadata-only; works while offline."""

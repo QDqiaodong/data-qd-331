@@ -27,7 +27,7 @@ directory). Payload keys are exactly 32 lowercase hex characters plus
 |--------|----------------------|----------|
 | `GET`  | `/blobs`             | JSON array of keys fully landed on disk (sorted) |
 | `PUT`  | `/blobs/<key>`       | Upload bytes; `204` on success, including same-key/same-content retries; `409` for same key with different content; `413` over 16 MiB |
-| `GET`  | `/blobs/<key>`       | `200` with the bytes, or `404` |
+| `GET`  | `/blobs/<key>`       | `200` with the bytes, or `404`; honors a standard single `Range: bytes=start-end` |
 | `DELETE` | `/blobs/<key>`    | `204` when deleted, `404` when already missing |
 
 Uploads are spooled to a hidden `.upload-*.part` file in `DIR`, fsynced and
@@ -35,6 +35,36 @@ atomically renamed to the final key, so a disconnected half upload never
 appears under its key and its spool file is removed (stale spools are cleaned
 on startup). The directory and metadata structures support up to 100 000
 payloads/request keys.
+
+### HTTP Range support and the block-batch protocol
+
+`GET /blobs/<key>` implements the standard single-range form
+`Range: bytes=start-end` (the endpoints are a **closed** interval):
+
+- a valid range answers `206` with `Content-Range: bytes <start>-<end>/<size>`
+  and `Content-Length: end-start+1`;
+- an `end` past EOF is clamped to the last byte;
+- a `start` at or past EOF answers `416` with `Content-Range: bytes */<size>`;
+- an open-ended `bytes=start-` and a suffix `bytes=-n` are also accepted;
+- no `Range` header keeps the original `200` full-body behavior (responses now
+  carry `Accept-Ranges: bytes`).
+
+The verifiable range client does not fetch one HTTP request per block group.
+Because its index format and verification protocol are implementation-defined
+and the library/service are upgraded together, the service additionally
+serves a private one-request batch endpoint used by `Mailbox.read_ranges`:
+
+```
+GET /blobs/<key>/blocks?indices=0,3,7
+```
+
+It returns the current bytes of the sorted unique aligned 64 KiB blocks
+concatenated in request order (each block's length is deterministic from the
+file size), with `X-Block-Protocol: blobqueue-blocks-v1`.  One `read_ranges`
+call therefore issues exactly one HTTP request even when the intervals span
+many disjoint block groups, and the response body is exactly the deduplicated
+touched block bytes (plus a few hundred bytes of headers), staying within the
+contract of touched-block bytes + 32 KiB on the wire.
 
 ## Mailbox API
 
@@ -83,6 +113,76 @@ process is still alive (identity-checked via `/proc/<pid>/stat` start time),
 so an overlapping upload can still finish; a killed producer's stale pending
 key is reclaimed as an orphan. Remote deletion/list failures raise `OSError`
 and the call is safely rerunnable.
+
+## Verifiable range reads for large messages
+
+Duty tools often need only a few offsets of a 16 MiB message; downloading the
+whole body is too expensive, and a bad block outside the requested offsets
+must not hide the intact bytes the operator asked for.  The range index is
+built on demand by the caller and works for local files, HTTP bodies and
+existing libraries/databases (the index table is created automatically when
+an old queue database is opened).
+
+```python
+from blobqueue import Mailbox, PayloadNotIndexed, UnreadablePayload
+
+mailbox = Mailbox("inbox.db", "blobs", payload_url="http://127.0.0.1:8765")
+message_id = mailbox.submit(b"..." * 1_000_000, request_id="order-42")
+
+mailbox.index_payload(message_id)          # -> None; durable, survives reopen
+fragments = mailbox.read_ranges(
+    message_id,
+    [(65535, 65537), (1_000_000, 1_000_040), (0, 16)],
+)                                          # -> tuple[bytes, ...] in call order
+```
+
+Contract:
+
+- Payloads are divided into aligned, zero-based 64 KiB blocks (the last block
+  is short when `size` is not a multiple of 64 KiB).  `index_payload(id)`
+  streams the **complete current body**, checks it against the message row's
+  length and SHA-256, records one SHA-256 per block in a durable
+  `payload_indexes` row keyed by message identity (with the row size/digest
+  bound to the message), and only then makes the index usable.  Success
+  returns `None`; reopening the database keeps the index.
+- `index_payload` on a missing message raises `KeyError(id)`.  A present
+  message whose complete body cannot be verified (missing, altered, truncated
+  or the service offline) raises `UnreadablePayload(id)` on both first builds
+  and rebuilds.  A failed first build leaves the message unindexed; a failed
+  rebuild leaves the previous index (and its verified fragments) intact.
+  At most 4096 **still-queued** messages may be indexed at once; rebuilding
+  an existing index is not counted as a new slot, and acknowledging a message
+  frees its slot.  Each message still obeys the 16 MiB cap.
+- `read_ranges(id, ranges)` takes 1–16 half-open integer intervals
+  `(start, end)` with `0 <= start < end <= size`; intervals are returned in
+  call order as `tuple[bytes, ...]`, may overlap, and the sum of fragment
+  lengths is at most 1 MiB.  Any invalid interval/count/total raises
+  `ValueError`.
+- At call start, an acknowledged or nonexistent message raises
+  `KeyError(id)`; a message without a usable index raises
+  `PayloadNotIndexed(id)` (a `LookupError` subclass).
+- The call reads the **current** payload and verifies every touched block
+  against the index before assembling the result.  A missing, changed or
+  unverifiable requested block, or an offline service, raises
+  `UnreadablePayload(id)` and the whole call returns no fragments.  Blocks
+  outside the request are never read, so corruption there does not affect the
+  result.  Range reads never acknowledge the message; a concurrent
+  acknowledgement during the read is treated as happening after it.
+- In remote mode all touched blocks are fetched with a single batched
+  `GET /blobs/<key>/blocks` request (at most two HTTP requests per call by
+  contract); the response's on-wire size (status line, headers and body,
+  including any evidence) is at most the deduplicated touched-block bytes plus
+  32 KiB.  The index never stores a copy of the body that could be answered
+  from.  `Mailbox.next` is unchanged and still verifies the entire head.
+
+`test_range_reads.py` covers the contract (local and in-process HTTP
+transports, boundary/overlap/out-of-order reads, reopen, validation,
+corruption isolation, rebuild retention, the 4096 bound and the standard
+Range protocol).  A real-subprocess acceptance that publishes and indexes a
+16 MiB message, restarts queue and service, measures request/wire counts
+through a counting proxy and walks every corruption/restore step lives at
+`/workspace/verify/run_range_acceptance.py` (`python3 -B` on that file prints
+`RANGE ACCEPTANCE OK`).
 
 ## Online disaster-recovery checkpoint and restore
 

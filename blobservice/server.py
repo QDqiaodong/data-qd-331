@@ -28,10 +28,18 @@ from pathlib import Path
 
 MAX_BODY = 16 * 1024 * 1024
 MAX_BLOBS = 100_000
+# Verifiable range reads divide payloads into aligned 64 KiB blocks; this
+# must match blobqueue.RANGE_BLOCK_SIZE (library and service ship together).
+RANGE_BLOCK_SIZE = 64 * 1024
+MAX_BLOCK_INDICES_PER_REQUEST = 4096
 BLOB_KEY_RE = re.compile(r"^[0-9a-f]{32}\.blob$")
 _TEMP_PREFIX = ".upload-"
 _TEMP_SUFFIX = ".part"
 _DIR_LOCK_NAME = ".blobservice.lock"
+
+
+class RangeNotSatisfiable(Exception):
+    """Raised internally when a single byte Range cannot be served (416)."""
 
 
 class PayloadTooLarge(Exception):
@@ -285,30 +293,114 @@ class BlobServiceHandler(BaseHTTPRequestHandler):
     # --------------------------------------------------------------- routes
 
     def do_GET(self) -> None:  # noqa: N802 - http.server API
-        key = self._route_key()
-        if key is None:
-            return
-        directory: Path = self.server.blob_dir
-        if key == "":
-            keys = []
-            try:
-                with os.scandir(directory) as entries:
-                    for entry in entries:
-                        try:
-                            if not BLOB_KEY_RE.fullmatch(entry.name):
-                                continue
-                            st = entry.stat(follow_symlinks=False)
-                            if stat.S_ISREG(st.st_mode):
-                                keys.append(entry.name)
-                        except OSError:
-                            continue
-            except FileNotFoundError:
-                directory.mkdir(parents=True, exist_ok=True)
-                keys = []
-            keys.sort()
-            self._reply_json(200, keys)
+        parsed = urllib.parse.urlsplit(self.path)
+        path = urllib.parse.unquote(parsed.path)
+        if path == "/blobs":
+            self._serve_blob_list()
             return
 
+        prefix = "/blobs/"
+        if not path.startswith(prefix):
+            self._reply_json(404, {"error": "not found"})
+            return
+        rest = path[len(prefix):]
+        # Private one-request batched block protocol used by blobqueue's
+        # verifiable range reads: /blobs/<key>/blocks?indices=0,3,7.
+        if rest.endswith("/blocks"):
+            key = rest[: -len("/blocks")]
+            if "/" in key or not BLOB_KEY_RE.fullmatch(key):
+                self._reply_json(400, {"error": "invalid blob key"})
+                return
+            self._serve_blocks(key, urllib.parse.parse_qs(parsed.query))
+            return
+        if not rest or "/" in rest or not BLOB_KEY_RE.fullmatch(rest):
+            self._reply_json(400, {"error": "invalid blob key"})
+            return
+        self._serve_blob_get(rest)
+
+    def _serve_blob_list(self) -> None:
+        directory: Path = self.server.blob_dir
+        keys = []
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    try:
+                        if not BLOB_KEY_RE.fullmatch(entry.name):
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                        if stat.S_ISREG(st.st_mode):
+                            keys.append(entry.name)
+                    except OSError:
+                        continue
+        except FileNotFoundError:
+            directory.mkdir(parents=True, exist_ok=True)
+            keys = []
+        keys.sort()
+        self._reply_json(200, keys)
+
+    def _parse_single_range(self, size: int):
+        """Parse one standard ``Range: bytes=...`` header.
+
+        Returns ``None`` when no Range header is present (serve the whole
+        blob), or an inclusive ``(start, end)`` pair already clamped to the
+        file.  Raises :class:`RangeNotSatisfiable` for a syntactically valid
+        but unsatisfiable range (caller answers 416).  A malformed header is
+        ignored per RFC 7233 and yields ``None``.
+        """
+        header = self.headers.get("Range")
+        if header is None or header == "":
+            return None
+        match = re.fullmatch(r"\s*bytes\s*=\s*([^,;]+?)\s*", header)
+        if match is None:
+            # Unknown unit or a multi-range request: this service implements
+            # the standard single-range form; ignore unsupported syntax.
+            return None
+        spec = match.group(1).strip()
+        try:
+            if spec.startswith("-"):
+                suffix = int(spec[1:])
+                if suffix <= 0:
+                    raise RangeNotSatisfiable()
+                start = max(0, size - suffix)
+                end = size - 1
+            elif spec.endswith("-"):
+                start = int(spec[:-1])
+                end = size - 1
+            elif "-" in spec:
+                start_text, end_text = spec.split("-", 1)
+                start = int(start_text)
+                end = int(end_text)
+            else:
+                return None
+        except ValueError:
+            return None
+
+        if start < 0 or end < 0 or start > end or start >= size:
+            raise RangeNotSatisfiable()
+        # An end beyond EOF is clamped to the final byte (closed interval).
+        if end >= size:
+            end = size - 1
+        return start, end
+
+    def _reply_range_not_satisfiable(self, size: int, key: str) -> None:
+        try:
+            body = json.dumps(
+                {"error": "range not satisfiable", "key": key, "size": size},
+                separators=(",", ":"),
+            ).encode("utf-8")
+            self.send_response(416)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+        except OSError:
+            self.close_connection = True
+
+    def _serve_blob_get(self, key: str) -> None:
+        directory: Path = self.server.blob_dir
         target = directory / key
         try:
             try:
@@ -321,14 +413,107 @@ class BlobServiceHandler(BaseHTTPRequestHandler):
                 if not stat.S_ISREG(st.st_mode):
                     self._reply_json(404, {"error": "blob not found", "key": key})
                     return
-                self.send_response(200)
+                size = st.st_size
+                try:
+                    rng = self._parse_single_range(size)
+                except RangeNotSatisfiable:
+                    self._reply_range_not_satisfiable(size, key)
+                    return
+
+                if rng is None:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Length", str(size))
+                    self.send_header("X-Blob-Key", key)
+                    self.end_headers()
+                    shutil.copyfileobj(stream, self.wfile, length=1 << 20)
+                    return
+
+                start, end = rng
+                length = end - start + 1  # closed interval
+                self.send_response(206)
                 self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("Content-Length", str(st.st_size))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                self.send_header("Content-Length", str(length))
                 self.send_header("X-Blob-Key", key)
                 self.end_headers()
-                shutil.copyfileobj(stream, self.wfile, length=1 << 20)
+                if self.command == "HEAD":
+                    return
+                stream.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = stream.read(min(1 << 20, remaining))
+                    if not chunk:
+                        raise OSError("blob ended before the requested range")
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
         except OSError as exc:
             self.log_message("GET %s failed: %s", key, exc)
+            self.close_connection = True
+
+    def _serve_blocks(self, key: str, query: dict) -> None:
+        """Serve several aligned 64 KiB blocks in one response.
+
+        The body is the requested blocks' current bytes concatenated in the
+        order of the sorted unique ``indices`` query parameter; block lengths
+        follow from the file size exactly like the library's block scheme.
+        """
+        raw_indices = query.get("indices", [""])[0]
+        try:
+            indices = sorted({int(part) for part in raw_indices.split(",") if part != ""})
+        except ValueError:
+            self._reply_json(400, {"error": "invalid block indices", "key": key})
+            return
+        if not indices or len(indices) > MAX_BLOCK_INDICES_PER_REQUEST:
+            self._reply_json(400, {"error": "invalid block indices", "key": key})
+            return
+
+        target = self.server.blob_dir / key
+        try:
+            try:
+                stream = open(target, "rb")
+            except FileNotFoundError:
+                self._reply_json(404, {"error": "blob not found", "key": key})
+                return
+            with stream:
+                st = os.fstat(stream.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    self._reply_json(404, {"error": "blob not found", "key": key})
+                    return
+                size = st.st_size
+                block_count = (size + RANGE_BLOCK_SIZE - 1) // RANGE_BLOCK_SIZE
+                for block_index in indices:
+                    if block_index < 0 or block_index >= block_count:
+                        self._reply_range_not_satisfiable(size, key)
+                        return
+                total_length = sum(
+                    min(RANGE_BLOCK_SIZE, size - block_index * RANGE_BLOCK_SIZE)
+                    for block_index in indices
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("X-Blob-Key", key)
+                self.send_header("X-Block-Protocol", "blobqueue-blocks-v1")
+                self.send_header("X-Block-Count", str(len(indices)))
+                self.send_header("Content-Length", str(total_length))
+                self.end_headers()
+                for block_index in indices:
+                    block_start = block_index * RANGE_BLOCK_SIZE
+                    block_length = min(
+                        RANGE_BLOCK_SIZE, size - block_start
+                    )
+                    stream.seek(block_start)
+                    remaining = block_length
+                    while remaining > 0:
+                        chunk = stream.read(min(1 << 20, remaining))
+                        if not chunk:
+                            raise OSError("blob ended before requested block")
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+        except OSError as exc:
+            self.log_message("GET blocks %s failed: %s", key, exc)
             self.close_connection = True
 
     def do_PUT(self) -> None:  # noqa: N802 - http.server API
