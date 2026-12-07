@@ -184,6 +184,63 @@ through a counting proxy and walks every corruption/restore step lives at
 `/workspace/verify/run_range_acceptance.py` (`python3 -B` on that file prints
 `RANGE ACCEPTANCE OK`).
 
+## Online quarantine and payload repair
+
+A duty operator can take one suspicious message out of normal consumption,
+let other messages keep flowing, and then rebuild its body from independent
+local mirrors while the original message identity is preserved.
+
+```python
+mailbox.quarantine(message_id)            # True / False (missing id)
+mailbox.repair_payload(message_id, ["/mnt/mirror-1", "/mnt/mirror-2"],
+                       before_install=notify_ops)
+```
+
+`quarantine(id)`:
+
+- An existing message is quarantined and `True` returned; repeated calls stay
+  `True`; a nonexistent id returns `False`.  The state is durable in the queue
+  database and shared across processes and reopen.
+- `next` returns the oldest still-*unquarantined* message in the original FIFO
+  order, and `DeliveryPool.reserve` only considers unquarantined messages.
+- A claim whose final `<id>.msg` is not yet visible is revoked: its bytes are
+  released from the budget, its token loses authority and a late
+  `deliver(id, token)` returns `None` without creating a final file or running
+  `after_publish`.  If the complete final file is already visible and merely
+  awaiting confirmation, `quarantine` returns `False` and the successful token
+  can still confirm the delivery.
+- Diagnostics keep working: `read_ranges` still reads the quarantined payload
+  and `acknowledge` still removes it.  Quarantine is current-library operating
+  state; `checkpoint` still archives the message as a normal pending one.
+
+`repair_payload(id, replicas, before_install=None)`:
+
+- `replicas` is 1-4 local mirror file paths holding candidate bytes of the
+  same message.  Each aligned 64 KiB block (including the short final block)
+  is checked against the durable index recorded by a previous successful
+  `index_payload`; the body is assembled from the first trusted copy of every
+  block, then its length and whole-body SHA-256 are checked.  Mirrors may be
+  missing, truncated or contain bad blocks as long as **every** block has at
+  least one trusted copy.  Mirrors are only read (never modified), at most the
+  original body length each.
+- Invalid arguments or a message that is not quarantined raise `ValueError`;
+  a missing message raises `KeyError(id)`; a missing/mismatched index raises
+  `PayloadNotIndexed(id)`; a body that cannot be assembled raises
+  `UnreadablePayload(id)`.  The last two leave the quarantine in place.
+- `before_install()` (optional) runs after the complete candidate verified and
+  before the target payload is touched.  Other processes may submit, reserve,
+  acknowledge and consume while it (or a target transfer) waits.  The full new
+  body is installed in one atomic step, and the quarantine is lifted only
+  after the original local store or HTTP service can serve the correct
+  bytes.  A target I/O or verification failure raises `OSError`, keeps the
+  quarantine and is safely retryable.  If the message was acknowledged while
+  the hook ran, `False` is returned and it is never resurrected.
+- The original id, FIFO order, successful `request_id` binding and existing
+  range index are preserved; revoked tokens stay invalid, and a message
+  acknowledged after repair is still reclaimed by the original `collect`.
+  The caller serializes quarantine/repair of one message; unrelated normal
+  operations run concurrently.
+
 ## Online disaster-recovery checkpoint and restore
 
 `checkpoint(mailbox, archive, after_cut=None)` exports one consistent metadata
@@ -332,9 +389,12 @@ payload_bytes=131072 corrupt_read=rejected acknowledged_collected=1
 
 The DeliveryPool unit suite (validation, quota/skip/expiry, token fencing,
 restart recovery, corruption retry, remote transport and the tracemalloc
-16 MiB bound) and the checkpoint/restore unit suite (consistent cuts,
+16 MiB bound), the checkpoint/restore unit suite (consistent cuts,
 post-cut acknowledgement/delivery, protection, receipts, archive integrity
-and id floors) run with the same `unittest` discovery. A full cross-process
+and id floors), and the quarantine/repair suites (`test_quarantine_repair.py`
+for the unit contract and `test_quarantine_acceptance.py` for the real
+`blobservice` + held-GET + subprocess operator scenario) run with the same
+`unittest` discovery. A full cross-process
 acceptance simulation of the 14 MiB A(10 remote)/B(12 local)/C(4 local)
 scenario - real `blobservice` subprocess, a pause-capable held-GET server,
 shared file clock, SIGKILL in `after_publish`, offline reopen and corruption

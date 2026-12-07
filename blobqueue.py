@@ -50,6 +50,25 @@ optionally suppressing messages already present as matching downstream
 ``<id>.msg`` delivery receipts (mismatches raise ``InvalidReceipt``).  See the
 module-level functions for the full contract.
 
+Online quarantine and repair
+----------------------------
+``Mailbox.quarantine(id)`` takes a suspicious message out of normal
+consumption without changing its id, FIFO position, request binding or range
+index: ``next`` and :class:`DeliveryPool` skip it, an unfinished delivery
+claim is revoked (its late ``deliver`` returns ``None`` and runs no callback),
+while a complete ``<id>.msg`` already visible keeps its confirmation.  The
+state is durable in the queue database and is current-library operating state,
+not part of a checkpoint archive.  ``Mailbox.repair_payload(id, replicas,
+before_install=None)`` cross-checks the message's stored 64 KiB block index
+against 1-4 local mirror files, assembles the earliest trusted copy of every
+block, verifies the whole-body length and SHA-256, and atomically replaces
+the original local or HTTP payload before lifting the quarantine.  Mirrors may
+be missing/truncated/corrupt; a block with no trusted copy raises
+``UnreadablePayload``.  The hook runs after full candidate verification and
+before the target is touched, so other processes keep working; an
+acknowledgement during it returns ``False`` and the message never reappears.
+A target I/O failure raises ``OSError`` and keeps the quarantine for a retry.
+
 All metadata transactions are short: no SQLite lock is held while waiting on
 remote I/O, so other processes can read and write metadata meanwhile.
 """
@@ -119,6 +138,11 @@ RANGE_MAX_INTERVALS = 16
 RANGE_MAX_TOTAL_BYTES = 1024 * 1024
 # At most 4096 messages that are both still queued and range-indexed.
 MAX_INDEXED_MESSAGES = 4096
+# Online payload repair (Mailbox.quarantine / Mailbox.repair_payload).
+# One quarantined message takes 1-4 local mirror files whose aligned 64 KiB
+# blocks are cross-checked against the message's durable range index; only
+# blocks with at least one trusted copy are assembled.
+QUARANTINE_MAX_REPLICAS = 4
 # Local durable index format (the block-digest packing is private to the
 # library; the HTTP batch protocol is negotiated with the upgraded service).
 PAYLOAD_INDEX_FORMAT = "blobqueue-payload-index-v1"
@@ -176,6 +200,14 @@ SCHEMA_STATEMENTS = (
     "blocks BLOB NOT NULL, "
     "created_at REAL NOT NULL, "
     "updated_at REAL NOT NULL)",
+    # Operational quarantine state of the current library (not part of the
+    # disaster-recovery archive): a quarantined message stays in FIFO metadata
+    # but is skipped by next()/DeliveryPool.reserve() until a verified repair
+    # installs a complete new body.  The row survives reopening and is shared
+    # by every process using this database.
+    "CREATE TABLE IF NOT EXISTS quarantined_messages ("
+    "message_id INTEGER PRIMARY KEY, "
+    "quarantined_at REAL NOT NULL)",
 )
 
 
@@ -340,7 +372,9 @@ class Mailbox:
     def _head_row(self):
         with self._connect() as db:
             row = db.execute(
-                "SELECT id,file,size,digest FROM messages ORDER BY id LIMIT 1"
+                "SELECT id,file,size,digest FROM messages "
+                "WHERE id NOT IN (SELECT message_id FROM quarantined_messages) "
+                "ORDER BY id LIMIT 1"
             ).fetchone()
             if row is None:
                 return None
@@ -353,8 +387,38 @@ class Mailbox:
 
     def _head_id(self):
         with self._connect() as db:
-            row = db.execute("SELECT id FROM messages ORDER BY id LIMIT 1").fetchone()
+            row = db.execute(
+                "SELECT id FROM messages "
+                "WHERE id NOT IN (SELECT message_id FROM quarantined_messages) "
+                "ORDER BY id LIMIT 1"
+            ).fetchone()
             return None if row is None else int(row["id"])
+
+    def _quarantine_snapshot(self, message_id):
+        """Return a consistency snapshot for one quarantine/repair attempt.
+
+        ``(row_exists, quarantined, reference_or_None)``.  Repairs compare the
+        reference against a snapshot taken before any mirror/target I/O so a
+        concurrent acknowledge can never resurrect an acknowledged message.
+        """
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT id,file,size,digest FROM messages WHERE id=?",
+                (message_id,),
+            ).fetchone()
+            quarantined = db.execute(
+                "SELECT 1 FROM quarantined_messages WHERE message_id=?",
+                (message_id,),
+            ).fetchone() is not None
+        if row is None:
+            return False, quarantined, None
+        reference = (
+            int(row["id"]),
+            row["file"],
+            int(row["size"]),
+            bytes(row["digest"]),
+        )
+        return True, quarantined, reference
 
     def _binding_for_blob(self, blob_key: str):
         with self._connect() as db:
@@ -656,7 +720,8 @@ class Mailbox:
                 raise UnreadablePayload(message_id)
 
             # Re-judge against current metadata: the fetched head may have
-            # been acknowledged (and collected) during the remote read.
+            # been acknowledged and/or quarantined during the remote read,
+            # in which case we judge the new current head instead.
             if self._head_id() != message_id:
                 continue
             return message_id, data
@@ -999,7 +1064,328 @@ class Mailbox:
             result = db.execute(
                 "DELETE FROM messages WHERE id=?", (message,)
             ).rowcount
+            db.execute(
+                "DELETE FROM quarantined_messages WHERE message_id=?",
+                (message,),
+            )
         return bool(result)
+
+    # ------------------------------------------------- quarantine / repair
+
+    def quarantine(self, id) -> bool:
+        """Take one suspicious message out of normal consumption.
+
+        The message keeps its id, FIFO position, request bindings and range
+        index, but :meth:`next` and :class:`DeliveryPool` skip it until a
+        verified :meth:`repair_payload` installs a complete body.  Quarantine
+        state is durable in the queue database and shared by every process
+        (it is current-library operating state, never part of a checkpoint
+        archive).
+
+        A claim whose delivery file has not become visible is revoked and its
+        budget released; the old token then has no authority and a late
+        ``deliver`` returns ``None`` without leaving a final file or running
+        its callback.  A claim whose complete ``<id>.msg`` is already visible
+        is left alone (the original token may still confirm it) and this call
+        returns ``False``.  Returns ``True`` for an existing message that is
+        quarantined, including repeated calls, and ``False`` for a
+        nonexistent one.
+        """
+        try:
+            message_id = int(id)
+        except (TypeError, ValueError):
+            raise ValueError("id must be a message id")
+        with self._write_tx() as db:
+            row = db.execute(
+                "SELECT id FROM messages WHERE id=?", (message_id,)
+            ).fetchone()
+            if row is None:
+                return False
+            outdir = self._delivery_outdir(db)
+            visible_final = outdir is not None and (
+                outdir / f"{message_id}.msg"
+            ).is_file()
+            try:
+                claim = db.execute(
+                    "SELECT state,final_name FROM delivery_claims WHERE message_id=?",
+                    (message_id,),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                # delivery_claims is created lazily by DeliveryPool.
+                claim = None
+            if claim is not None and claim["state"] == "published":
+                final_name = claim["final_name"] or f"{message_id}.msg"
+                if outdir is not None and (outdir / final_name).is_file():
+                    # Already delivered and merely awaiting confirmation:
+                    # leave the successful token able to finish confirming.
+                    return False
+                # A published marker without the visible file is a stale/crashed
+                # publication: revoke it and quarantine below.
+            elif claim is None and visible_final:
+                # A complete final file is visible (possibly from a crash that
+                # lost the claim row) and may still be confirmed.
+                return False
+            # Revoke an incomplete claim (also a stale 'published' marker with
+            # no visible file).  Quota is derived from claim rows, so deleting
+            # it releases the bytes immediately.
+            try:
+                db.execute(
+                    "DELETE FROM delivery_claims WHERE message_id=?", (message_id,)
+                )
+            except sqlite3.OperationalError:
+                # delivery_claims is created lazily by DeliveryPool.
+                pass
+            db.execute(
+                "INSERT OR IGNORE INTO quarantined_messages "
+                "(message_id, quarantined_at) VALUES (?,?)",
+                (message_id, time.time()),
+            )
+        return True
+
+    def _delivery_outdir(self, db=None):
+        """Durable delivery directory recorded by a :class:`DeliveryPool`.
+
+        Pass the caller's open connection to avoid a second SQLite connection
+        while a write transaction is held.
+        """
+        try:
+            if db is not None:
+                row = db.execute(
+                    "SELECT outdir FROM delivery_config WHERE id=1"
+                ).fetchone()
+            else:
+                with self._connect() as own:
+                    row = own.execute(
+                        "SELECT outdir FROM delivery_config WHERE id=1"
+                    ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return None if row is None else Path(row["outdir"])
+
+    def _repair_block_digests(self, message_id, size, digest):
+        index = self._payload_index_row(message_id)
+        if index is None:
+            raise PayloadNotIndexed(message_id)
+        if (
+            index["format"] != PAYLOAD_INDEX_FORMAT
+            or int(index["block_size"]) != RANGE_BLOCK_SIZE
+            or int(index["size"]) != size
+            or bytes(index["digest"]) != digest
+        ):
+            raise PayloadNotIndexed(message_id)
+        packed = bytes(index["blocks"])
+        block_count = int(index["block_count"])
+        if len(packed) != block_count * 32:
+            raise PayloadNotIndexed(message_id)
+        expected_count = (size + RANGE_BLOCK_SIZE - 1) // RANGE_BLOCK_SIZE
+        if block_count != expected_count:
+            raise PayloadNotIndexed(message_id)
+        return [packed[i * 32:(i + 1) * 32] for i in range(block_count)]
+
+    @staticmethod
+    def _read_mirror_blocks(path, size, block_digests):
+        """Return trusted ``{block_index: bytes}`` from one local mirror.
+
+        At most ``size`` bytes are read from the mirror.  A missing,
+        unreadable, truncated or corrupt mirror simply contributes the blocks
+        that still match; it is never modified.  A bad block is skipped and
+        later blocks are still offered, so a local bad block never hides the
+        intact bytes after it.
+        """
+        lengths = [
+            min(RANGE_BLOCK_SIZE, size - index * RANGE_BLOCK_SIZE)
+            for index in range(len(block_digests))
+        ]
+        result = {}
+        try:
+            stream = open(path, "rb")
+        except (OSError, TypeError, ValueError):
+            return result
+        try:
+            with stream:
+                for block_index, length in enumerate(lengths):
+                    data = stream.read(length)
+                    if len(data) != length:
+                        break
+                    if hashlib.sha256(data).digest() == block_digests[block_index]:
+                        result[block_index] = data
+        except OSError:
+            pass
+        return result
+
+    def _install_local_payload(self, blob_key: str, body: bytes) -> None:
+        """Atomically replace one local payload and verify the result."""
+        target = self.blobs / blob_key
+        staged = None
+        try:
+            with NamedTemporaryFile(
+                dir=self.blobs, prefix=".repair-", suffix=".part", delete=False
+            ) as output:
+                staged = Path(output.name)
+                output.write(body)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(staged, target)
+            staged = None
+        except OSError:
+            raise
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+        try:
+            with open(target, "rb") as stream:
+                readback = stream.read(len(body) + 1)
+        except OSError as error:
+            raise OSError(f"local payload {blob_key} failed readback") from error
+        if len(readback) != len(body) or hashlib.sha256(readback).digest() != hashlib.sha256(body).digest():
+            raise OSError(f"local payload {blob_key} failed readback verification")
+
+    def _install_http_payload(self, blob_key: str, body: bytes) -> None:
+        """Install one repaired body on the HTTP service and verify it.
+
+        The message is quarantined during the repair, so no consumer can
+        observe the brief window in which a corrupt service copy is removed
+        and replaced by the verified body.
+        """
+        try:
+            self._http_put(blob_key, body)
+        except ValueError as error:
+            # Same key, different (corrupt) content: delete and re-upload.
+            try:
+                self._http_delete(blob_key)
+                self._http_put(blob_key, body)
+            except ValueError as retry_error:  # pragma: no cover - defensive
+                raise OSError(
+                    f"payload service refused repaired body for {blob_key}: "
+                    f"{retry_error}"
+                ) from error
+        try:
+            readback = self._http_get(blob_key)
+        except OSError as error:
+            raise OSError(
+                f"payload service could not serve repaired {blob_key}"
+            ) from error
+        if len(readback) != len(body) or hashlib.sha256(readback).digest() != hashlib.sha256(body).digest():
+            raise OSError(
+                f"payload service returned wrong bytes for repaired {blob_key}"
+            )
+
+    def repair_payload(self, id, replicas, before_install=None) -> bool:
+        """Rebuild one quarantined message from local mirror files.
+
+        ``replicas`` is 1-4 local file paths holding candidate bytes of the
+        same message.  Using the message's previously established 64 KiB
+        block index (including the short final block) every aligned block is
+        checked; the body is assembled from whichever mirror supplies the
+        first trusted copy of each block, then its length and whole-body
+        SHA-256 are checked.  Mirrors may be missing, truncated or contain
+        bad blocks as long as every block has at least one trusted copy.
+        Mirrors are only read (never modified), each at most the original body
+        length.
+
+        The optional ``before_install()`` runs after the complete candidate
+        has verified and before the target payload is touched; other
+        processes may submit, reserve, acknowledge and consume meanwhile.  The
+        new body is installed so it takes effect in one step, and the
+        quarantine is only lifted after the original local store or HTTP
+        service can serve the correct body.  If the message was acknowledged
+        while ``before_install`` ran, ``False`` is returned and it is never
+        resurrected.
+
+        Returns ``True`` when the repair is installed and the message can be
+        consumed again.  Invalid arguments or a message that is not
+        quarantined raise ``ValueError``; a missing message raises
+        ``KeyError(id)``; a missing/mismatched index raises
+        :class:`PayloadNotIndexed`; an unassemblable candidate raises
+        :class:`UnreadablePayload` (the last two keep the quarantine).  An
+        I/O failure while writing/verifying the target raises ``OSError`` and
+        keeps the quarantine for a retry.  The original id, FIFO order,
+        request bindings and block index are preserved; old delivery tokens
+        stay revoked.  The caller serializes quarantine/repair of one message;
+        unrelated normal operations may run concurrently.
+        """
+        # --- argument validation -------------------------------------------
+        if isinstance(replicas, (str, bytes, bytearray)):
+            raise ValueError("replicas must be 1-4 local file paths")
+        try:
+            raw_replicas = list(replicas)
+        except TypeError as error:
+            raise ValueError("replicas must be 1-4 local file paths") from error
+        if not (1 <= len(raw_replicas) <= QUARANTINE_MAX_REPLICAS):
+            raise ValueError(
+                f"replicas must contain between 1 and {QUARANTINE_MAX_REPLICAS} paths"
+            )
+        mirror_paths = []
+        for replica in raw_replicas:
+            try:
+                mirror_paths.append(os.fspath(replica))
+            except TypeError as error:
+                raise ValueError("replicas must be local file paths") from error
+        if before_install is not None and not callable(before_install):
+            raise ValueError("before_install must be callable")
+        try:
+            message_id = int(id)
+        except (TypeError, ValueError):
+            raise ValueError("id must be a message id")
+
+        exists, quarantined, reference = self._quarantine_snapshot(message_id)
+        if not exists:
+            raise KeyError(id)
+        if not quarantined:
+            raise ValueError(f"message {message_id} is not quarantined")
+        _mid, _filename, size, digest = reference
+
+        block_digests = self._repair_block_digests(message_id, size, digest)
+
+        # --- assemble and verify the complete candidate -------------------
+        trusted = {}
+        for path in mirror_paths:
+            for block_index, data in self._read_mirror_blocks(
+                path, size, block_digests
+            ).items():
+                trusted.setdefault(block_index, data)
+        missing = [index for index in range(len(block_digests)) if index not in trusted]
+        if missing:
+            raise UnreadablePayload(message_id)
+        body = b"".join(trusted[index] for index in range(len(block_digests)))
+        if len(body) != size or hashlib.sha256(body).digest() != digest:
+            raise UnreadablePayload(message_id)
+
+        # --- callback, then install ---------------------------------------
+        if before_install is not None:
+            before_install()
+
+        exists, still_quarantined, current = self._quarantine_snapshot(message_id)
+        if not exists or current != reference:
+            # Acknowledged (or otherwise changed) while the callback ran: do
+            # not install and never let the message reappear.
+            return False
+        if not still_quarantined:
+            # Someone else already lifted the quarantine; treat as done.
+            return True
+
+        binding = self._binding_for_blob(_filename)
+        if (
+            binding is not None
+            and binding["transport"] == "http"
+            and self.payload_url is not None
+        ):
+            self._install_http_payload(_filename, body)
+        else:
+            self._install_local_payload(_filename, body)
+
+        # The original store can now serve the correct body.  Only then lift
+        # the quarantine; an acknowledgement that raced the install must not
+        # be undone.
+        exists, _quarantined, current = self._quarantine_snapshot(message_id)
+        if not exists or current != reference:
+            return False
+        with self._write_tx() as db:
+            db.execute(
+                "DELETE FROM quarantined_messages WHERE message_id=?",
+                (message_id,),
+            )
+        return True
 
     # --------------------------------------------------------------- collect
 
@@ -1744,6 +2130,18 @@ class DeliveryPool:
         self._clock = clock if clock is not None else (lambda: int(time.time()))
         with mailbox._write_tx() as db:
             db.execute(
+                "CREATE TABLE IF NOT EXISTS delivery_config ("
+                "id INTEGER PRIMARY KEY, outdir TEXT NOT NULL)"
+            )
+            # Record the delivery directory so Mailbox.quarantine() can tell a
+            # complete, visible <id>.msg (confirmation still allowed) from a
+            # revoked, unpublished claim, in every process.
+            if db.execute("SELECT outdir FROM delivery_config WHERE id=1").fetchone() is None:
+                db.execute(
+                    "INSERT INTO delivery_config (id, outdir) VALUES (1, ?)",
+                    (str(self.outdir),),
+                )
+            db.execute(
                 "CREATE TABLE IF NOT EXISTS delivery_claims ("
                 "message_id INTEGER PRIMARY KEY REFERENCES messages(id), "
                 "worker TEXT NOT NULL, "
@@ -1824,12 +2222,12 @@ class DeliveryPool:
                 return None
 
             # Smallest id that (a) fits the remaining budget - oversized
-            # messages are skipped - and (b) is not held by a live claim or
-            # already published.  Expired claims are eligible again and are
-            # replaced below with a fresh token.
+            # messages are skipped - (b) is not held by a live claim or
+            # already published, and (c) is not quarantined for repair.
             candidate = db.execute(
                 "SELECT m.id AS id, m.size AS size FROM messages AS m "
                 "WHERE m.size <= ? "
+                "  AND m.id NOT IN (SELECT message_id FROM quarantined_messages) "
                 "  AND NOT EXISTS ("
                 "      SELECT 1 FROM delivery_claims AS c "
                 "      WHERE c.message_id = m.id "
@@ -1889,6 +2287,7 @@ class DeliveryPool:
             candidate = db.execute(
                 "SELECT m.id AS id, m.size AS size FROM messages AS m "
                 "WHERE m.id=? "
+                "  AND m.id NOT IN (SELECT message_id FROM quarantined_messages) "
                 "  AND NOT EXISTS ("
                 "      SELECT 1 FROM delivery_claims AS c "
                 "      WHERE c.message_id = m.id "
