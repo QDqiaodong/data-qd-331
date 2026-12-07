@@ -28,6 +28,7 @@ remote I/O, so other processes can read and write metadata meanwhile.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -47,6 +48,17 @@ MAX_BODY = 16 * 1024 * 1024
 BLOB_NAME_RE = re.compile(r"^[0-9a-f]{32}\.blob$")
 # Caller-supplied request keys: 1-64 ASCII letters/digits.
 REQUEST_KEY_RE = re.compile(r"^[A-Za-z0-9]{1,64}$")
+
+# Delivery pool limits (see DeliveryPool).
+DELIVERY_WORKER_RE = REQUEST_KEY_RE
+DELIVERY_TTL_MIN = 1
+DELIVERY_TTL_MAX = 3600
+# Fixed chunk size for streaming payload verification/delivery so a 16 MiB
+# body never becomes one Python allocation.
+DELIVERY_CHUNK_SIZE = 64 * 1024
+# The delivery directory namespace is sized like the payload store: at most
+# 100 000 delivered message files per library.
+MAX_DELIVERIES = 100_000
 
 _REQUEST_BINDING_PREFIX = "blobqueue/request-key-v1/"
 
@@ -276,6 +288,35 @@ class Mailbox:
             # Read one byte beyond the declared size so an over-long file is
             # rejected by the length comparison, exactly like the baseline.
             return stream.read(size + 1)
+
+    @contextmanager
+    def open_payload(self, message_id):
+        """Open a message payload as a chunked binary stream.
+
+        Unlike :meth:`next`, the body is never buffered whole: callers read
+        fixed-size chunks and verify length/SHA-256 incrementally, which
+        keeps Python allocation peaks bounded for the 16 MiB limit.  The
+        stream is either the local blob file or the remote HTTP response.
+        Opening/reading failures surface as ``OSError`` (including
+        ``urllib.error.HTTPError`` and connection refusals).
+        """
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT file FROM messages WHERE id=?", (message_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(message_id)
+        filename = row["file"]
+        binding = self._binding_for_blob(filename)
+        if binding is not None and binding["transport"] == "http" and self.payload_url:
+            stream = self._http_open("GET", filename)
+        else:
+            # Legacy local rows and keyed-local bindings live here.
+            stream = (self.blobs / filename).open("rb")
+        try:
+            yield stream
+        finally:
+            stream.close()
 
     def _local_store_atomic(self, blob_key: str, body: bytes) -> None:
         target = self.blobs / blob_key
@@ -522,3 +563,336 @@ class Mailbox:
                     removed.append(key)
 
         return tuple(sorted(removed))
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Best-effort durability barrier for a directory entry change."""
+    try:
+        flags = os.O_RDONLY
+        if hasattr(os, "O_DIRECTORY"):
+            flags |= os.O_DIRECTORY
+        fd = os.open(directory, flags)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+class DeliveryPool:
+    """Multi-process claim/delivery pool backed by one :class:`Mailbox`.
+
+    Several downstream worker processes share one byte budget
+    (``byte_limit``), one SQLite metadata database (``mailbox.path``), one
+    exclusive delivery directory (``outdir``) and one integer clock
+    (``clock``).  Every process that works the same library constructs a
+    pool with the same arguments; claim ownership and remaining quota are
+    durable in the shared database, so concurrency and reopen share state.
+
+    Lifecycle per message::
+
+        reserve(worker, ttl) -> (id, token, size) | None
+        deliver(id, token, after_publish=...) -> Path(outdir/<id>.msg)
+
+    A claim occupies ``size`` bytes of the budget while it is incomplete and
+    unexpired (clock reaches ``claimed_at + ttl`` at which point the budget
+    is released).  Expired claims whose result was never submitted can be
+    re-assigned to another worker with a fresh token; the old token then
+    loses authority.  Once the complete final file ``outdir/<id>.msg`` is
+    visible the message is never dispatched again, even if the token has
+    expired; the token that published it can finish confirmation after a
+    restart without re-reading the payload.
+
+    The pool never holds a metadata transaction while downloading the
+    payload, streaming it to the staging file, or running
+    ``after_publish``.
+    """
+
+    def __init__(self, mailbox: Mailbox, outdir, byte_limit: int, clock=None):
+        if isinstance(byte_limit, bool) or not isinstance(byte_limit, int) or byte_limit <= 0:
+            raise ValueError("byte_limit must be a positive integer number of bytes")
+        if clock is not None and not callable(clock):
+            raise ValueError("clock must be a callable returning non-decreasing integer seconds")
+        self.mailbox = mailbox
+        self.outdir = Path(outdir)
+        self.outdir.mkdir(parents=True, exist_ok=True)
+        self.byte_limit = byte_limit
+        # Default clock is Unix integer seconds.  Tests inject a callable that
+        # reads a shared, same-source non-decreasing integer clock so several
+        # processes can advance time together.
+        self._clock = clock if clock is not None else (lambda: int(time.time()))
+        with mailbox._write_tx() as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS delivery_claims ("
+                "message_id INTEGER PRIMARY KEY REFERENCES messages(id), "
+                "worker TEXT NOT NULL, "
+                "token TEXT NOT NULL UNIQUE, "
+                "claimed_at INTEGER NOT NULL, "
+                "expires_at INTEGER NOT NULL, "
+                # 'active'  : claimed, payload delivery not yet published
+                # 'published': outdir/<id>.msg is visible, confirmation pending
+                "state TEXT NOT NULL, "
+                "final_name TEXT, "
+                "published_at INTEGER, "
+                "updated_at INTEGER NOT NULL)"
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_delivery_claims_worker "
+                "ON delivery_claims(worker)"
+            )
+
+    # ------------------------------------------------------------- clock/state
+
+    def _now(self) -> int:
+        return int(self._clock())
+
+    def _load_delivery(self, message_id: int):
+        with self.mailbox._connect() as db:
+            message = db.execute(
+                "SELECT id,file,size,digest FROM messages WHERE id=?",
+                (message_id,),
+            ).fetchone()
+            claim = db.execute(
+                "SELECT message_id,worker,token,claimed_at,expires_at,state,"
+                "final_name,published_at FROM delivery_claims WHERE message_id=?",
+                (message_id,),
+            ).fetchone()
+        return message, claim
+
+    # ---------------------------------------------------------------- reserve
+
+    def reserve(self, worker, ttl):
+        """Claim the smallest eligible message that fits the remaining budget.
+
+        Only judges claim state and sizes; the message body is never read.
+        Returns ``(id, token, size)`` or ``None`` when no message can be
+        claimed (including when ``worker`` already holds a valid claim).
+        """
+        if not isinstance(worker, str) or not DELIVERY_WORKER_RE.fullmatch(worker):
+            raise ValueError("worker must be 1-64 ASCII alphanumeric characters")
+        if isinstance(ttl, bool) or not isinstance(ttl, int) or not (
+            DELIVERY_TTL_MIN <= ttl <= DELIVERY_TTL_MAX
+        ):
+            raise ValueError("ttl must be an integer in [1, 3600] seconds")
+
+        now = self._now()
+        token = uuid.uuid4().hex
+
+        with self.mailbox._write_tx() as db:
+            # Each worker may hold at most one valid (active, unexpired) claim.
+            held = db.execute(
+                "SELECT message_id FROM delivery_claims "
+                "WHERE worker=? AND state='active' AND expires_at > ?",
+                (worker, now),
+            ).fetchone()
+            if held is not None:
+                return None
+
+            # Bytes occupied by incomplete claims: live unexpired claims and
+            # deliveries whose final file is visible but not yet confirmed.
+            used_row = db.execute(
+                "SELECT COALESCE(SUM(m.size), 0) AS used "
+                "FROM delivery_claims AS c "
+                "JOIN messages AS m ON m.id = c.message_id "
+                "WHERE c.state='published' "
+                "   OR (c.state='active' AND c.expires_at > ?)",
+                (now,),
+            ).fetchone()
+            remaining = self.byte_limit - int(used_row["used"])
+            if remaining <= 0:
+                return None
+
+            # Smallest id that (a) fits the remaining budget - oversized
+            # messages are skipped - and (b) is not held by a live claim or
+            # already published.  Expired claims are eligible again and are
+            # replaced below with a fresh token.
+            candidate = db.execute(
+                "SELECT m.id AS id, m.size AS size FROM messages AS m "
+                "WHERE m.size <= ? "
+                "  AND NOT EXISTS ("
+                "      SELECT 1 FROM delivery_claims AS c "
+                "      WHERE c.message_id = m.id "
+                "        AND (c.state='published' "
+                "             OR (c.state='active' AND c.expires_at > ?))"
+                "  ) "
+                "ORDER BY m.id ASC LIMIT 1",
+                (remaining, now),
+            ).fetchone()
+            if candidate is None:
+                return None
+
+            message_id = int(candidate["id"])
+            size = int(candidate["size"])
+            expires_at = now + ttl
+            db.execute(
+                "INSERT INTO delivery_claims ("
+                "message_id,worker,token,claimed_at,expires_at,state,"
+                "final_name,published_at,updated_at) "
+                "VALUES (?,?,?,?,?,'active',NULL,NULL,?) "
+                "ON CONFLICT(message_id) DO UPDATE SET "
+                "worker=excluded.worker, "
+                "token=excluded.token, "
+                "claimed_at=excluded.claimed_at, "
+                "expires_at=excluded.expires_at, "
+                "state='active', final_name=NULL, published_at=NULL, "
+                "updated_at=excluded.updated_at",
+                (message_id, worker, token, now, expires_at, now),
+            )
+            return message_id, token, size
+
+    # ---------------------------------------------------------------- deliver
+
+    def deliver(self, id, token, after_publish=None):
+        """Deliver a claimed payload to ``outdir/<id>.msg`` and confirm it.
+
+        The body is streamed and verified (length + SHA-256) before the final
+        file is atomically published.  Only the current, unexpired token can
+        make the first publication; a stale/mismatched/expired token returns
+        ``None``.  Payload problems raise :class:`UnreadablePayload` with the
+        message preserved and no final file.  A token that already published
+        the file (possibly in a process that died in ``after_publish``) is
+        accepted after reopen: the same path is returned and confirmation is
+        completed without reading the payload or running the callback again.
+        """
+        try:
+            message_id = int(id)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(token, str):
+            return None
+
+        message, claim = self._load_delivery(message_id)
+        if claim is None or claim["token"] != token:
+            return None
+
+        final_path = self.outdir / f"{message_id}.msg"
+
+        # Already published (or a crash left the complete final name): finish
+        # confirmation idempotently.  Never re-read the payload and never run
+        # the publication callback a second time.
+        if claim["state"] == "published" or final_path.exists() or message is None:
+            return self._complete_published(message_id, token, final_path)
+
+        if self._now() >= int(claim["expires_at"]):
+            return None
+
+        size = int(message["size"])
+        expected_digest = bytes(message["digest"])
+        staged = self.outdir / (
+            f".delivery-{message_id}-{os.getpid()}-{uuid.uuid4().hex[:16]}.part"
+        )
+
+        # Stream the payload into a hidden staging file with bounded buffers;
+        # no metadata transaction is held here, so other processes may
+        # reserve in parallel and the (possibly stuck) download does not
+        # block the pool database.
+        try:
+            verified = self._stream_verify(
+                message_id, staged, size, expected_digest
+            )
+        except (OSError, http.client.HTTPException) as exc:
+            staged.unlink(missing_ok=True)
+            raise UnreadablePayload(message_id) from exc
+
+        if not verified:
+            staged.unlink(missing_ok=True)
+            raise UnreadablePayload(message_id)
+
+        published_at = self._now()
+        try:
+            # Short serialization section: re-check the token fence and the
+            # expiry against current metadata, then create the final name
+            # exactly once (hard link gives O_EXCL semantics and atomic
+            # appearance of an already-complete file) and durably mark the
+            # claim published.  The SQLite write lock serializes this with
+            # reserve()'s claim reassignment.
+            with self.mailbox._write_tx() as db:
+                current = db.execute(
+                    "SELECT token,state,expires_at FROM delivery_claims "
+                    "WHERE message_id=?",
+                    (message_id,),
+                ).fetchone()
+                live_message = db.execute(
+                    "SELECT id FROM messages WHERE id=?", (message_id,)
+                ).fetchone()
+                if (
+                    live_message is None
+                    or current is None
+                    or current["token"] != token
+                    or current["state"] != "active"
+                    or self._now() >= int(current["expires_at"])
+                ):
+                    return None
+                # Fails with FileExistsError if <id>.msg is already present;
+                # the final file is never overwritten.
+                os.link(staged, final_path)
+                _fsync_directory(self.outdir)
+                db.execute(
+                    "UPDATE delivery_claims SET state='published', "
+                    "final_name=?, published_at=?, updated_at=? "
+                    "WHERE message_id=?",
+                    (final_path.name, published_at, published_at, message_id),
+                )
+        except FileExistsError:
+            # An earlier/parallel publication already owns the final name.
+            return self._complete_published(message_id, token, final_path)
+        finally:
+            # The hard link keeps the bytes under final_path; the staging name
+            # is always removed (best effort).
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        # The final file is now visible and durable.  The callback runs before
+        # confirmation; if it kills the process or raises, the published row
+        # and file remain for restart recovery.
+        if after_publish is not None:
+            after_publish(final_path)
+
+        self._confirm(message_id, token)
+        return final_path
+
+    def _stream_verify(self, message_id, staged: Path, size: int, expected_digest: bytes) -> bool:
+        """Stream one payload to ``staged`` while checking length/SHA-256."""
+        digest = hashlib.sha256()
+        total = 0
+        with self.mailbox.open_payload(message_id) as stream, open(staged, "wb") as output:
+            while True:
+                chunk = stream.read(DELIVERY_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > size:
+                    # Declared size exceeded: reject without buffering the body.
+                    return False
+                digest.update(chunk)
+                output.write(chunk)
+            output.flush()
+            os.fsync(output.fileno())
+        return total == size and digest.digest() == expected_digest
+
+    def _confirm(self, message_id: int, token: str) -> None:
+        """Delete the queue reference and retire the claim (metadata-only)."""
+        self.mailbox.acknowledge(message_id)
+        with self.mailbox._write_tx() as db:
+            db.execute(
+                "DELETE FROM delivery_claims WHERE message_id=? AND token=?",
+                (message_id, token),
+            )
+
+    def _complete_published(self, message_id: int, token: str, final_path: Path):
+        """Finish a publication whose final file is already visible."""
+        if not final_path.is_file():
+            return None
+        # Confirmation works offline and never touches the payload service.
+        self.mailbox.acknowledge(message_id)
+        with self.mailbox._write_tx() as db:
+            db.execute(
+                "DELETE FROM delivery_claims WHERE message_id=? AND token=?",
+                (message_id, token),
+            )
+        return final_path

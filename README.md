@@ -88,6 +88,66 @@ Use one database and its own protected blob directory (POSIX filesystem with
 hard links for the legacy insert path). The caller coordinates ownership of
 the oldest message.
 
+## Multi-process delivery pool (`DeliveryPool`)
+
+`DeliveryPool` adds a shared byte budget and durable claim/token state on the
+same SQLite database, so several downstream worker processes can consume one
+library together. Every process that works the library constructs a pool with
+the same `outdir`, `byte_limit` and a clock from the same source:
+
+```python
+from blobqueue import DeliveryPool
+
+pool = DeliveryPool(mailbox, "/var/lib/blobqueue/deliveries", 14 * 1024 * 1024)
+claim = pool.reserve("worker-7", ttl=300)   # -> (id, token, size) or None
+if claim is not None:
+    message_id, token, size = claim
+    path = pool.deliver(message_id, token, after_publish=handle_file)
+    # path == Path("/var/lib/blobqueue/deliveries/<id>.msg"); message acknowledged
+```
+
+Contract:
+
+- `DeliveryPool(mailbox, outdir, byte_limit, clock=None)`: `byte_limit` is a
+  positive integer number of bytes; `clock` defaults to Unix integer seconds
+  (`int(time.time())`) and tests may inject any callable returning a shared,
+  non-decreasing integer clock (for example one backed by a file or a
+  `multiprocessing.Value`). The pool is the sole manager of `outdir`; final
+  files are exactly `outdir/<id>.msg` (at most 100 000 deliveries).
+- `reserve(worker, ttl)` only judges claim state and sizes, never reads the
+  body. `worker` is 1–64 ASCII alphanumeric and `ttl` an integer in 1–3600;
+  invalid arguments raise `ValueError`. Each worker holds at most one valid
+  claim. The pool deducts the sizes of all incomplete, unexpired claims (and
+  of published-but-unconfirmed deliveries), then picks the smallest
+  unclaimed id whose size fits the remaining budget; oversized messages are
+  skipped. It returns `(id, token, size)` or `None`.
+- A claim expires when the clock reaches `claimed_at + ttl`; its bytes are
+  released and a message whose delivery result was never submitted can be
+  re-assigned with a fresh random token. The previous token then has no
+  authority. Claim and quota state live in the `delivery_claims` table, so
+  concurrency and reopen share ownership and budget.
+- `deliver(id, token, after_publish=None)` streams the payload in 64 KiB
+  chunks (a 16 MiB body adds under ~0.2 MiB of traced peak in the deliver call),
+  verifying length and SHA-256, writes a hidden staging file and atomically
+  publishes the **complete** final name via a no-overwrite hard link. Only the
+  current unexpired token can make the first publication; stale, mismatched or
+  expired tokens return `None`. Metadata transactions are short and are never
+  held across the download, the body write or `after_publish`.
+- Size/SHA-256 mismatch, a missing payload or an offline payload service raise
+  `UnreadablePayload(id)`; the message and its claim are preserved, no final
+  file exists and the still-valid token can retry.
+- `after_publish(path)` runs only after `outdir/<id>.msg` is first visible and
+  before the message is confirmed. If the process dies (or the callback
+  raises) after visibility, the message is never dispatched again even when
+  the token expires; reopening and calling `deliver(id, the_successful_token)`
+  returns the same path and completes confirmation without re-reading the
+  payload or running the callback again. Any other token returns `None`.
+- While the pool is enabled it owns claiming and confirmation; the legacy
+  `Mailbox.next` remains a read-only, checksum-verifying observation call and
+  the old local/remote production entries (`submit` with or without
+  `request_id`) are unchanged. Without a `DeliveryPool`, the legacy usage is
+  exactly as before.
+
 ## Run locally
 
 Python 3.9+ with the standard library. The synthetic demo uses a 128 KiB body
@@ -104,7 +164,23 @@ Expected demonstration output
 payload_bytes=131072 corrupt_read=rejected acknowledged_collected=1
 ```
 
-A full end-to-end acceptance simulation (real `blobservice` subprocess, a
-pause-capable forwarding proxy, and independent worker processes covering
-orphan reclamation, paused receipts, concurrent acknowledge/collect and
-offline replay) lives outside the package at `/workspace/selftest/`.
+The DeliveryPool unit suite (validation, quota/skip/expiry, token fencing,
+restart recovery, corruption retry, remote transport and the tracemalloc
+16 MiB bound) runs with the same `unittest` discovery. A full cross-process
+acceptance simulation of the 14 MiB A(10 remote)/B(12 local)/C(4 local)
+scenario - real `blobservice` subprocess, a pause-capable held-GET server,
+shared file clock, SIGKILL in `after_publish`, offline reopen and corruption
+retry - is at `/workspace/selftest/run_acceptance.py` (helper workers in
+`pool_worker.py`, held server in `held_get_server.py`, 16-process reserve
+stress in `stress_reserve.py`):
+
+```sh
+python3 -B /workspace/selftest/run_acceptance.py     # 36 checks, prints ACCEPTANCE OK
+python3 -B /workspace/selftest/stress_reserve.py
+```
+
+The earlier end-to-end acceptance simulation for the baseline queue (real
+`blobservice` subprocess, a pause-capable forwarding proxy, and independent
+worker processes covering orphan reclamation, paused receipts, concurrent
+acknowledge/collect and offline replay) lives outside the package at
+`/workspace/selftest/` as well.
