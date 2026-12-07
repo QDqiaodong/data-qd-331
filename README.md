@@ -36,6 +36,55 @@ appears under its key and its spool file is removed (stale spools are cleaned
 on startup). The directory and metadata structures support up to 100 000
 payloads/request keys.
 
+### Online storage evacuation (`BlobServiceServer.evacuate`)
+
+Duty staff can move a live library from an old directory onto a fresh disk
+without taking the HTTP service down. Callers keep using the same address and
+the same object keys:
+
+```python
+server.evacuate(target, after_copy=None)   # -> the target directory's Path
+```
+
+- `target` is another **existing, empty-on-first-use, exclusive** directory; a
+  different filesystem is supported. At most one evacuation runs at a time: a
+  different target or a second concurrent attempt raises `ValueError`; the same
+  target resumes an interrupted attempt, and retrying an already-finished
+  target simply returns its `Path`.
+- Each key is streamed to a hidden staging file on the target, fsynced, then
+  fully re-read and byte-compared against the source; only a completely
+  verified replica takes its final name and (after the optional callback)
+  takes part in serving. The 100 000-object and 16 MiB-per-object limits are
+  unchanged.
+- Foreground writes and deletes are mirrored onto the target inside the same
+  short commit section as the source change, so a deleted key never
+  resurrects from a background replica and a same-key rewrite always wins
+  over a stale in-flight copy. Same-content PUT still answers `204`,
+  different content `409`; after a DELETE the key answers `404` and may then
+  be rewritten with different bytes. `GET /blobs` lists exactly the currently
+  existing keys once each, and ordinary GET, Range and batched block reads
+  always return one complete version of the requested key.
+- `after_copy(key)` is an optional test callback invoked after a background
+  copy of `key` is fully verified and before that replica participates in
+  serving. No lock that can block HTTP traffic is held while it runs or while
+  the body is copied: reads and writes of the same key and every other key
+  keep progressing while it is paused.
+- A durable append-only journal lives under
+  `target/.blobservice-evac/journal.jsonl`, with a pointer in the source
+  directory. If the process is killed mid-move (both disks still present),
+  restarting the service on the **old** directory immediately restores every
+  confirmed write and delete with no evacuation rerun; passing the same
+  target to `evacuate` again (or letting the service auto-resume it) reuses
+  verified replicas and finishes the job. A failed I/O or callback step
+  raises `OSError`, demotes every promoted replica, preserves all successful
+  HTTP operations and is safely retryable.
+- Success is returned only after every target replica is re-verified against
+  the live key set and the running server has switched its authoritative
+  directory to the target. The old directory can then be unmounted; a service
+  started on the target alone serves the identical keys and bytes, including
+  any indexed `Mailbox` sparse-range reads (the block index never needs
+  rebuilding because keys and bytes do not change).
+
 ### HTTP Range support and the block-batch protocol
 
 `GET /blobs/<key>` implements the standard single-range form
