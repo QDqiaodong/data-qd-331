@@ -22,16 +22,34 @@ characters of ``SHA-256("blobqueue/request-key-v1/" + request_id)`` plus
 original message id, even after that message was acknowledged or while the
 payload service is offline.
 
+Disaster recovery
+-----------------
+``checkpoint(mailbox, archive, after_cut=None)`` takes one consistent metadata
+cut of a live library (unacknowledged message ids/order/length/digest, the
+highest allocated id, and every successful request-id binding including
+acknowledged ones) and streams every cut payload into a self-contained archive
+directory that appears atomically only after all bodies verify.  The optional
+``after_cut`` hook runs after the cut and before the first body read; other
+processes keep working meanwhile and cut payloads stay protected from
+``collect`` even if acknowledged during the export.  ``restore(archive,
+destination, receipts=None)`` rebuilds a local mailbox from such an archive,
+optionally suppressing messages already present as matching downstream
+``<id>.msg`` delivery receipts (mismatches raise ``InvalidReceipt``).  See the
+module-level functions for the full contract.
+
 All metadata transactions are short: no SQLite lock is held while waiting on
 remote I/O, so other processes can read and write metadata meanwhile.
 """
 from __future__ import annotations
 
+import ctypes
+import errno
 import hashlib
 import http.client
 import json
 import os
 import re
+import shutil
 import sqlite3
 import time
 import urllib.error
@@ -44,10 +62,26 @@ from tempfile import NamedTemporaryFile
 
 MAX_BODY = 16 * 1024 * 1024
 
+# Hard library capacity: at most 100 000 live messages and 100 000 request
+# keys, matching the payload service namespace limit.
+MAX_MESSAGES = 100_000
+MAX_REQUESTS = 100_000
+# SQLite INTEGER is a signed 64-bit value; ids must stay below this ceiling.
+SQLITE_MAX_INTEGER = (1 << 63) - 1
+
 # 32 lowercase hex characters followed by ".blob" (uuid4 hex namespace).
 BLOB_NAME_RE = re.compile(r"^[0-9a-f]{32}\.blob$")
 # Caller-supplied request keys: 1-64 ASCII letters/digits.
 REQUEST_KEY_RE = re.compile(r"^[A-Za-z0-9]{1,64}$")
+# Delivery receipts are "<id>.msg" where id is a standard decimal positive
+# integer (no sign, no leading zeros, no whitespace).
+RECEIPT_NAME_RE = re.compile(r"^[1-9][0-9]*\.msg$")
+
+# Online disaster-recovery archive format.
+ARCHIVE_FORMAT = "blobqueue-archive-v1"
+ARCHIVE_MANIFEST = "MANIFEST.json"
+ARCHIVE_BLOB_DIR = "blobs"
+ARCHIVE_TMP_PREFIX = ".archive-"
 
 # Delivery pool limits (see DeliveryPool).
 DELIVERY_WORKER_RE = REQUEST_KEY_RE
@@ -62,9 +96,55 @@ MAX_DELIVERIES = 100_000
 
 _REQUEST_BINDING_PREFIX = "blobqueue/request-key-v1/"
 
+# Schema shared by a live Mailbox and by restore() when it builds a fresh
+# destination library (delivery_claims is created lazily by DeliveryPool).
+SCHEMA_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS messages ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+    "file TEXT UNIQUE NOT NULL, size INTEGER NOT NULL, "
+    "digest BLOB NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS requests ("
+    "request_key TEXT PRIMARY KEY, "
+    "blob_key TEXT UNIQUE NOT NULL, "
+    "size INTEGER NOT NULL, "
+    "digest BLOB NOT NULL, "
+    "message_id INTEGER, "
+    "transport TEXT NOT NULL DEFAULT 'local', "
+    "pid INTEGER NOT NULL, "
+    "starttime TEXT, "
+    "created_at REAL NOT NULL, "
+    "updated_at REAL NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_requests_message ON requests(message_id)",
+    # One in-flight checkpoint/export per library.  The row is created at the
+    # metadata cut and removed once the archive is published (or the export
+    # fails); its protected blob keys make collect() keep every cut payload
+    # even if it is acknowledged meanwhile.
+    "CREATE TABLE IF NOT EXISTS checkpoint_exports ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+    "archive TEXT NOT NULL, stage TEXT NOT NULL, "
+    "pid INTEGER NOT NULL, starttime TEXT, "
+    "created_at REAL NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS checkpoint_protected ("
+    "export_id INTEGER NOT NULL, blob_key TEXT NOT NULL, "
+    "PRIMARY KEY (export_id, blob_key))",
+)
+
 
 class UnreadablePayload(OSError):
     """The queue head is referenced but its bytes are missing/corrupt/offline."""
+
+    def __init__(self, message_id):
+        super().__init__(message_id)
+        self.message_id = message_id
+
+
+class InvalidReceipt(ValueError):
+    """A delivery receipt exists for an archived message but does not match it.
+
+    Subclass of :class:`ValueError`.  Carries the affected message id so an
+    operator can repair the downstream delivery directory; the payload is
+    never silently skipped nor re-enqueued.
+    """
 
     def __init__(self, message_id):
         super().__init__(message_id)
@@ -129,29 +209,8 @@ class Mailbox:
         # Never route loopback service traffic through ambient HTTP proxies.
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with self._write_tx() as db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS messages ("
-                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-                "file TEXT UNIQUE NOT NULL, size INTEGER NOT NULL, "
-                "digest BLOB NOT NULL)"
-            )
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS requests ("
-                "request_key TEXT PRIMARY KEY, "
-                "blob_key TEXT UNIQUE NOT NULL, "
-                "size INTEGER NOT NULL, "
-                "digest BLOB NOT NULL, "
-                "message_id INTEGER, "
-                "transport TEXT NOT NULL DEFAULT 'local', "
-                "pid INTEGER NOT NULL, "
-                "starttime TEXT, "
-                "created_at REAL NOT NULL, "
-                "updated_at REAL NOT NULL)"
-            )
-            db.execute(
-                "CREATE INDEX IF NOT EXISTS idx_requests_message "
-                "ON requests(message_id)"
-            )
+            for statement in SCHEMA_STATEMENTS:
+                db.execute(statement)
 
     # ------------------------------------------------------------ metadata I/O
 
@@ -521,13 +580,23 @@ class Mailbox:
         (rows in ``messages``) are never touched, and a key with a durable
         pending binding whose owner process is still alive is protected so an
         overlapping upload can still publish.  Orphaned bindings from killed
-        producers are reclaimed.  Remote failures raise OSError and the call
-        is safely rerunnable.
+        producers are reclaimed.  A live checkpoint export additionally
+        protects every payload captured in its metadata cut; a killed export
+        loses that protection and its hidden staging directory is removed so
+        the same archive path can be retried.  Remote failures raise OSError
+        and the call is safely rerunnable.
         """
         with self._connect() as db:
             active = {row[0] for row in db.execute("SELECT file FROM messages")}
             bindings = db.execute(
                 "SELECT blob_key, message_id, pid, starttime FROM requests"
+            ).fetchall()
+            exports = db.execute(
+                "SELECT id, archive, stage, pid, starttime "
+                "FROM checkpoint_exports"
+            ).fetchall()
+            protected_rows = db.execute(
+                "SELECT export_id, blob_key FROM checkpoint_protected"
             ).fetchall()
 
         protected = set()
@@ -536,6 +605,31 @@ class Mailbox:
                 int(binding["pid"]), binding["starttime"]
             ):
                 protected.add(binding["blob_key"])
+
+        live_exports = set()
+        dead_exports = []
+        for export in exports:
+            if _owner_alive(int(export["pid"]), export["starttime"]):
+                live_exports.add(int(export["id"]))
+            else:
+                dead_exports.append(export)
+        for row in protected_rows:
+            if int(row["export_id"]) in live_exports:
+                protected.add(row["blob_key"])
+
+        # Reap killed/abandoned exports: drop their metadata protection and
+        # remove the hidden staging directory so a retry starts clean.
+        for export in dead_exports:
+            stage = Path(export["stage"])
+            shutil.rmtree(stage, ignore_errors=True)
+            with self._write_tx() as db:
+                db.execute(
+                    "DELETE FROM checkpoint_protected WHERE export_id=?",
+                    (export["id"],),
+                )
+                db.execute(
+                    "DELETE FROM checkpoint_exports WHERE id=?", (export["id"],)
+                )
 
         removed = []
 
@@ -563,6 +657,600 @@ class Mailbox:
                     removed.append(key)
 
         return tuple(sorted(removed))
+
+    # ------------------------------------------------------------ checkpoint
+
+    def checkpoint(self, archive, after_cut=None):
+        """Export a consistent, self-contained disaster-recovery archive.
+
+        See the module-level :func:`checkpoint` function for the contract.
+        Only one export per library may be active at a time.
+        """
+        archive_path = Path(archive)
+        if archive_path.exists():
+            raise FileExistsError(archive_path)
+        if after_cut is not None and not callable(after_cut):
+            raise ValueError("after_cut must be callable")
+
+        archive_path.parent.mkdir(parents=True, exist_ok=True)
+        stage = archive_path.parent / (
+            f"{ARCHIVE_TMP_PREFIX}{archive_path.name}-{os.getpid()}-{uuid.uuid4().hex}"
+        )
+        try:
+            stage.mkdir()
+            cut = self._checkpoint_cut(archive_path, stage)
+            # The cut is committed and its payloads are protected.  The hook
+            # runs with no SQLite transaction held, before any cut body is
+            # read; other processes may commit, acknowledge, deliver and
+            # collect while it (or a remote read) is waiting.
+            if after_cut is not None:
+                after_cut()
+            stage_blobs = stage / ARCHIVE_BLOB_DIR
+            stage_blobs.mkdir()
+            for message in cut["messages"]:
+                self._stage_cut_payload(message, stage_blobs)
+            self._write_manifest(stage, self._build_manifest(cut))
+            _fsync_directory(stage_blobs)
+            _fsync_directory(stage)
+            with self._write_tx() as db:
+                db.execute(
+                    "DELETE FROM checkpoint_protected WHERE export_id=?",
+                    (cut["export_id"],),
+                )
+                db.execute(
+                    "DELETE FROM checkpoint_exports WHERE id=?",
+                    (cut["export_id"],),
+                )
+            # The archive appears under its final name only after every cut
+            # payload has been verified; never replace an existing target.
+            _rename_no_replace(stage, archive_path)
+            _fsync_directory(archive_path.parent)
+        except BaseException:
+            shutil.rmtree(stage, ignore_errors=True)
+            try:
+                with self._write_tx() as db:
+                    row = db.execute(
+                        "SELECT id FROM checkpoint_exports WHERE stage=?",
+                        (str(stage),),
+                    ).fetchone()
+                    if row is not None:
+                        db.execute(
+                            "DELETE FROM checkpoint_protected WHERE export_id=?",
+                            (row["id"],),
+                        )
+                        db.execute(
+                            "DELETE FROM checkpoint_exports WHERE id=?",
+                            (row["id"],),
+                        )
+            except sqlite3.Error:
+                pass
+            raise
+        return archive_path
+
+    def _checkpoint_cut(self, archive_path: Path, stage: Path):
+        """Take one consistent metadata snapshot and register its protection."""
+        # Reap exports whose owner process is gone first, including any stage
+        # directory they left behind; their keys must be collectable again.
+        with self._connect() as db:
+            exports = db.execute(
+                "SELECT id, stage, pid, starttime FROM checkpoint_exports"
+            ).fetchall()
+        dead = [
+            row for row in exports
+            if not _owner_alive(int(row["pid"]), row["starttime"])
+        ]
+        for row in dead:
+            shutil.rmtree(Path(row["stage"]), ignore_errors=True)
+
+        now = time.time()
+        pid = os.getpid()
+        starttime = _proc_starttime(pid)
+        with self._write_tx() as db:
+            in_flight = db.execute(
+                "SELECT id FROM checkpoint_exports LIMIT 1"
+            ).fetchone()
+            if in_flight is not None:
+                raise RuntimeError(
+                    "a checkpoint export is already in progress for this library"
+                )
+            message_rows = db.execute(
+                "SELECT id,file,size,digest FROM messages ORDER BY id"
+            ).fetchall()
+            if len(message_rows) > MAX_MESSAGES:
+                raise ValueError("library exceeds the 100000 message archive limit")
+            # The highest id ever allocated.  With AUTOINCREMENT the durable
+            # sqlite_sequence counter survives the deletion of every message
+            # row; MAX(messages.id) is the fallback for legacy libraries.
+            sequence = db.execute(
+                "SELECT seq FROM sqlite_sequence WHERE name='messages'"
+            ).fetchone()
+            if sequence is not None:
+                max_id = int(sequence["seq"])
+            else:
+                max_row = db.execute(
+                    "SELECT MAX(id) AS max_id FROM messages"
+                ).fetchone()
+                max_id = 0 if max_row["max_id"] is None else int(max_row["max_id"])
+            # Only published, successful bindings (message_id not NULL),
+            # including bindings whose message has since been acknowledged.
+            request_rows = db.execute(
+                "SELECT request_key, blob_key, size, digest, message_id, transport "
+                "FROM requests WHERE message_id IS NOT NULL ORDER BY request_key"
+            ).fetchall()
+            if len(request_rows) > MAX_REQUESTS:
+                raise ValueError("library exceeds the 100000 request-key archive limit")
+            cursor = db.execute(
+                "INSERT INTO checkpoint_exports "
+                "(archive, stage, pid, starttime, created_at) VALUES (?,?,?,?,?)",
+                (str(archive_path), str(stage), pid, starttime, now),
+            )
+            export_id = int(cursor.lastrowid)
+            db.executemany(
+                "INSERT INTO checkpoint_protected (export_id, blob_key) VALUES (?,?)",
+                [(export_id, row["file"]) for row in message_rows],
+            )
+
+        messages = [
+            {
+                "id": int(row["id"]),
+                "blob": row["file"],
+                "size": int(row["size"]),
+                "digest": bytes(row["digest"]).hex(),
+                "transport": self._cut_transport(row["file"]),
+            }
+            for row in message_rows
+        ]
+        requests = [
+            {
+                "request_id": row["request_key"],
+                "blob": row["blob_key"],
+                "size": int(row["size"]),
+                "digest": bytes(row["digest"]).hex(),
+                "message_id": int(row["message_id"]),
+                "transport": row["transport"],
+            }
+            for row in request_rows
+        ]
+        return {
+            "export_id": export_id,
+            "max_id": max_id,
+            "messages": messages,
+            "requests": requests,
+        }
+
+    def _cut_transport(self, blob_key: str) -> str:
+        """Resolve the transport of a cut payload exactly like open_payload."""
+        binding = self._binding_for_blob(blob_key)
+        if binding is not None and binding["transport"] == "http" and self.payload_url:
+            return "http"
+        return "local"
+
+    def _stage_cut_payload(self, message, stage_blobs: Path) -> None:
+        """Stream one cut payload into the staging archive and verify it."""
+        message_id = message["id"]
+        blob_key = message["blob"]
+        size = message["size"]
+        expected = bytes.fromhex(message["digest"])
+        target = stage_blobs / blob_key
+        staged = target.with_name(
+            f".part-{blob_key}-{os.getpid()}-{uuid.uuid4().hex[:16]}"
+        )
+        try:
+            try:
+                if message["transport"] == "http":
+                    source = self._http_open("GET", blob_key)
+                else:
+                    source = (self.blobs / blob_key).open("rb")
+            except OSError as error:
+                raise UnreadablePayload(message_id) from error
+            digest = hashlib.sha256()
+            total = 0
+            try:
+                with source, open(staged, "wb") as output:
+                    while True:
+                        chunk = source.read(DELIVERY_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > size:
+                            break
+                        digest.update(chunk)
+                        output.write(chunk)
+                    output.flush()
+                    os.fsync(output.fileno())
+            except (OSError, http.client.HTTPException) as error:
+                raise UnreadablePayload(message_id) from error
+            if total != size or digest.digest() != expected:
+                raise UnreadablePayload(message_id)
+            os.replace(staged, target)
+            staged = None
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+
+    @staticmethod
+    def _build_manifest(cut) -> dict:
+        return {
+            "format": ARCHIVE_FORMAT,
+            "created_at": time.time(),
+            "max_id": cut["max_id"],
+            "messages": cut["messages"],
+            "requests": cut["requests"],
+        }
+
+    def _write_manifest(self, stage: Path, manifest: dict) -> None:
+        target = stage / ARCHIVE_MANIFEST
+        staged = target.with_name(f".{ARCHIVE_MANIFEST}.{uuid.uuid4().hex}.part")
+        try:
+            with open(staged, "wb") as output:
+                output.write(
+                    json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8")
+                )
+                output.write(b"\n")
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(staged, target)
+            staged = None
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+
+
+def checkpoint(mailbox: Mailbox, archive, after_cut=None) -> Path:
+    """Export ``mailbox`` to a self-contained disaster-recovery archive.
+
+    One consistent metadata cut fixes the ids, FIFO order, lengths and SHA-256
+    digests of every unacknowledged message, the highest allocated message id
+    at cut time, and every successful ``request_id`` binding with its original
+    message id (including acknowledged ones).  Unpublished requests and
+    consumer delivery tokens are not part of the cut.  At most one export per
+    library may run at once.
+
+    ``archive`` must not exist yet; the final directory appears only after all
+    cut payloads have been copied and verified, so an interrupted export is
+    never visible.  Missing or corrupt cut bodies raise
+    :class:`UnreadablePayload`; an existing target raises
+    :class:`FileExistsError`.  Returns the archive :class:`Path`.
+    """
+    if not isinstance(mailbox, Mailbox):
+        raise ValueError("mailbox must be a blobqueue.Mailbox instance")
+    return mailbox.checkpoint(archive, after_cut=after_cut)
+
+
+def restore(archive, destination, receipts=None) -> Mailbox:
+    """Rebuild a local :class:`Mailbox` from a checkpoint archive.
+
+    The destination must not exist; on any failure nothing is left under that
+    final path.  Every archived body and the manifest metadata are verified
+    before publication.  When ``receipts`` (a downstream
+    :class:`DeliveryPool` delivery directory, kept quiescent during the call)
+    contains a matching ``<id>.msg`` for an archived message, that message is
+    treated as already delivered and is omitted from the restored queue; an
+    existing receipt whose length or digest does not match raises
+    :class:`InvalidReceipt` (a :class:`ValueError`).  Receipts beyond the cut
+    only raise the restored library's id lower bound.  Returns the reopened
+    local mailbox rooted at ``destination/queue.db`` and
+    ``destination/blobs``.
+    """
+    archive_path = Path(archive)
+    destination = Path(destination)
+    if destination.exists():
+        raise FileExistsError(destination)
+
+    manifest = _load_validate_manifest(archive_path)
+    delivered, receipt_floor = _scan_receipts(receipts, manifest)
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    stage = destination.parent / (
+        f".restore-{destination.name}-{os.getpid()}-{uuid.uuid4().hex}"
+    )
+    stage_blobs = stage / "blobs"
+    try:
+        stage_blobs.mkdir(parents=True)
+        restored_messages = []
+        for message in manifest["messages"]:
+            if message["id"] in delivered:
+                # Downstream already holds this exact payload: do not redeliver
+                # and do not need a local copy of its bytes.
+                continue
+            _copy_verify_archive_blob(archive_path, stage_blobs, message)
+            restored_messages.append(message)
+
+        db_path = stage / "queue.db"
+        db = sqlite3.connect(db_path)
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            for statement in SCHEMA_STATEMENTS:
+                db.execute(statement)
+            now = time.time()
+            for message in restored_messages:
+                db.execute(
+                    "INSERT INTO messages (id,file,size,digest) VALUES (?,?,?,?)",
+                    (
+                        message["id"],
+                        message["blob"],
+                        message["size"],
+                        bytes.fromhex(message["digest"]),
+                    ),
+                )
+            # Replay-safe successful request bindings.  Unpublished requests
+            # were not archived; restored rows are treated as already settled,
+            # so the pid/starttime owner fields are inert placeholders.
+            for request in manifest["requests"]:
+                db.execute(
+                    "INSERT INTO requests ("
+                    "request_key, blob_key, size, digest, message_id, "
+                    "transport, pid, starttime, created_at, updated_at) "
+                    "VALUES (?,?,?,?,?,?,0,NULL,?,?)",
+                    (
+                        request["request_id"],
+                        request["blob"],
+                        request["size"],
+                        bytes.fromhex(request["digest"]),
+                        request["message_id"],
+                        request["transport"],
+                        now,
+                        now,
+                    ),
+                )
+            floor = max(
+                [
+                    manifest["max_id"],
+                    receipt_floor,
+                    max((m["id"] for m in restored_messages), default=0),
+                ]
+                + [r["message_id"] for r in manifest["requests"]]
+            )
+            if floor > SQLITE_MAX_INTEGER:
+                raise ValueError("restored id floor exceeds the SQLite integer limit")
+            if floor > 0:
+                # sqlite_sequence only exists after the first AUTOINCREMENT
+                # row; a throwaway insert materializes it.  Delete any
+                # messages counter left by the explicit-id inserts above and
+                # park the durable counter at the restored id floor.
+                db.execute(
+                    "INSERT INTO checkpoint_exports "
+                    "(archive, stage, pid, starttime, created_at) "
+                    "VALUES ('','',0,NULL,0)"
+                )
+                db.execute(
+                    "DELETE FROM sqlite_sequence WHERE name='messages'"
+                )
+                db.execute(
+                    "INSERT INTO sqlite_sequence(name, seq) VALUES('messages', ?)",
+                    (floor,),
+                )
+                db.execute("DELETE FROM checkpoint_exports")
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+        _fsync_directory(stage_blobs)
+        _fsync_directory(stage)
+        _rename_no_replace(stage, destination)
+        _fsync_directory(destination.parent)
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+
+    return Mailbox(destination / "queue.db", destination / "blobs")
+
+
+def _rename_no_replace(stage: Path, target: Path) -> None:
+    """Atomically move ``stage`` to ``target``, failing if ``target`` exists."""
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        result = libc.renameat2(
+            -100, os.fsencode(str(stage)), -100, os.fsencode(str(target)), 1
+        )
+        if result == 0:
+            return
+        code = ctypes.get_errno()
+        if code == errno.ENOSYS:
+            raise AttributeError("renameat2 unavailable")
+        if code == errno.EEXIST:
+            raise FileExistsError(target)
+        raise OSError(code, os.strerror(code), str(target))
+    except AttributeError:
+        # Portable fallback: the public entry points already rejected an
+        # existing target, so a raise here means a racy external creator.
+        if target.exists():
+            raise FileExistsError(target)
+        os.rename(stage, target)
+
+
+def _load_validate_manifest(archive_path: Path) -> dict:
+    manifest_path = archive_path / ARCHIVE_MANIFEST
+    try:
+        with open(manifest_path, "rb") as handle:
+            manifest = json.loads(handle.read().decode("utf-8"))
+    except FileNotFoundError as exc:
+        raise ValueError(f"archive is missing {ARCHIVE_MANIFEST}") from exc
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        raise ValueError("archive manifest is unreadable or invalid") from exc
+    if not isinstance(manifest, dict) or manifest.get("format") != ARCHIVE_FORMAT:
+        raise ValueError("archive manifest has an unknown format")
+
+    max_id = manifest.get("max_id")
+    if not isinstance(max_id, int) or isinstance(max_id, bool) or max_id < 0:
+        raise ValueError("archive manifest has an invalid max_id")
+
+    messages = manifest.get("messages")
+    if not isinstance(messages, list) or len(messages) > MAX_MESSAGES:
+        raise ValueError("archive manifest has an invalid messages section")
+    seen_ids, seen_blobs = set(), set()
+    previous_id = 0
+    for message in messages:
+        if not isinstance(message, dict):
+            raise ValueError("archive manifest has an invalid message entry")
+        mid = message.get("id")
+        blob = message.get("blob")
+        size = message.get("size")
+        digest = message.get("digest")
+        transport = message.get("transport")
+        if (
+            not isinstance(mid, int) or isinstance(mid, bool) or mid <= 0
+            or not isinstance(blob, str) or not BLOB_NAME_RE.fullmatch(blob)
+            or not isinstance(size, int) or isinstance(size, bool)
+            or not 0 <= size <= MAX_BODY
+            or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or transport not in ("local", "http")
+        ):
+            raise ValueError("archive manifest has an invalid message entry")
+        if mid in seen_ids or blob in seen_blobs or mid <= previous_id:
+            raise ValueError("archive manifest has duplicate or unordered messages")
+        if mid > max_id:
+            raise ValueError("archive message id exceeds the archived max_id")
+        seen_ids.add(mid)
+        seen_blobs.add(blob)
+        previous_id = mid
+    if not messages and max_id != 0:
+        raise ValueError("archive max_id must be zero when no messages are cut")
+
+    requests = manifest.get("requests")
+    if not isinstance(requests, list) or len(requests) > MAX_REQUESTS:
+        raise ValueError("archive manifest has an invalid requests section")
+    # Acknowledged bindings keep their original id, which may be above the
+    # highest still-live cut id; both sources bound the valid id range.
+    id_ceiling = max(
+        [max_id]
+        + [int(r.get("message_id")) for r in requests
+           if isinstance(r, dict) and isinstance(r.get("message_id"), int)
+           and not isinstance(r.get("message_id"), bool)]
+    )
+    seen_keys, seen_request_blobs = set(), set()
+    for request in requests:
+        if not isinstance(request, dict):
+            raise ValueError("archive manifest has an invalid request entry")
+        key = request.get("request_id")
+        blob = request.get("blob")
+        size = request.get("size")
+        digest = request.get("digest")
+        original_id = request.get("message_id")
+        transport = request.get("transport")
+        if (
+            not isinstance(key, str) or not REQUEST_KEY_RE.fullmatch(key)
+            or not isinstance(blob, str) or not BLOB_NAME_RE.fullmatch(blob)
+            or not isinstance(size, int) or isinstance(size, bool)
+            or not 0 <= size <= MAX_BODY
+            or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or not isinstance(original_id, int) or isinstance(original_id, bool)
+            or original_id <= 0 or original_id > id_ceiling
+            or transport not in ("local", "http")
+        ):
+            raise ValueError("archive manifest has an invalid request entry")
+        if key in seen_keys or blob in seen_request_blobs:
+            raise ValueError("archive manifest has duplicate request bindings")
+        seen_keys.add(key)
+        seen_request_blobs.add(blob)
+
+    blob_dir = archive_path / ARCHIVE_BLOB_DIR
+    if not blob_dir.is_dir():
+        raise ValueError("archive is missing its blob directory")
+    archived_blobs = set()
+    for entry in blob_dir.iterdir():
+        if not entry.is_file() or not BLOB_NAME_RE.fullmatch(entry.name):
+            raise ValueError("archive blob directory contains unexpected files")
+        archived_blobs.add(entry.name)
+    if archived_blobs != seen_blobs:
+        raise ValueError("archive blobs do not match the manifest")
+    return manifest
+
+
+def _scan_receipts(receipts, manifest: dict):
+    """Classify delivery receipts against the cut.
+
+    Returns ``(delivered_ids, id_floor)``: matching receipts for cut messages
+    mark them delivered; every well-formed receipt id raises the id floor.
+    """
+    if receipts is None:
+        return set(), 0
+    receipt_dir = Path(receipts)
+    if not receipt_dir.is_dir():
+        raise ValueError("receipts path is not a directory")
+    by_id = {message["id"]: message for message in manifest["messages"]}
+    delivered = set()
+    floor = 0
+    for entry in sorted(receipt_dir.iterdir()):
+        match = RECEIPT_NAME_RE.fullmatch(entry.name)
+        if match is None:
+            # Names outside the <decimal-positive-id>.msg namespace are not
+            # delivery receipts and cannot participate in restore.
+            continue
+        if not entry.is_file():
+            continue
+        receipt_id = int(match.group(0).split(".", 1)[0])
+        if receipt_id > SQLITE_MAX_INTEGER:
+            raise ValueError("receipt id exceeds the SQLite integer limit")
+        floor = max(floor, receipt_id)
+        message = by_id.get(receipt_id)
+        if message is None:
+            # Outside the cut: only the id lower bound is affected.
+            continue
+        try:
+            actual_size = entry.stat().st_size
+            digest = hashlib.sha256()
+            with open(entry, "rb") as handle:
+                while True:
+                    chunk = handle.read(DELIVERY_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+        except OSError as exc:
+            raise InvalidReceipt(receipt_id) from exc
+        if (
+            actual_size != message["size"]
+            or digest.hexdigest() != message["digest"]
+        ):
+            raise InvalidReceipt(receipt_id)
+        delivered.add(receipt_id)
+    return delivered, floor
+
+
+def _copy_verify_archive_blob(archive_path: Path, stage_blobs: Path, message) -> None:
+    """Copy one archived payload into the restore staging area, verifying it."""
+    message_id = message["id"]
+    blob_key = message["blob"]
+    size = message["size"]
+    expected = bytes.fromhex(message["digest"])
+    source_path = archive_path / ARCHIVE_BLOB_DIR / blob_key
+    target = stage_blobs / blob_key
+    staged = target.with_name(
+        f".part-{blob_key}-{os.getpid()}-{uuid.uuid4().hex[:16]}"
+    )
+    try:
+        try:
+            source = open(source_path, "rb")
+        except OSError as exc:
+            raise UnreadablePayload(message_id) from exc
+        digest = hashlib.sha256()
+        total = 0
+        try:
+            with source, open(staged, "wb") as output:
+                while True:
+                    chunk = source.read(DELIVERY_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > size:
+                        break
+                    digest.update(chunk)
+                    output.write(chunk)
+                output.flush()
+                os.fsync(output.fileno())
+        except OSError as exc:
+            raise UnreadablePayload(message_id) from exc
+        if total != size or digest.digest() != expected:
+            raise UnreadablePayload(message_id)
+        os.replace(staged, target)
+        staged = None
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
 
 
 def _fsync_directory(directory: Path) -> None:
@@ -737,6 +1425,70 @@ class DeliveryPool:
                 "token=excluded.token, "
                 "claimed_at=excluded.claimed_at, "
                 "expires_at=excluded.expires_at, "
+                "state='active', final_name=NULL, published_at=NULL, "
+                "updated_at=excluded.updated_at",
+                (message_id, worker, token, now, expires_at, now),
+            )
+            return message_id, token, size
+
+    def _reserve_specific(self, worker, ttl, message_id):
+        """Claim one explicitly chosen eligible message.
+
+        Harness-only hook used by the disaster-recovery acceptance workers,
+        which must deliver a non-head message (for example C while B remains
+        queued).  It applies the same worker, budget, expiry and claim-fence
+        rules as :meth:`reserve`; returns ``(id, token, size)`` or ``None``.
+        """
+        if not isinstance(worker, str) or not DELIVERY_WORKER_RE.fullmatch(worker):
+            raise ValueError("worker must be 1-64 ASCII alphanumeric characters")
+        if isinstance(ttl, bool) or not isinstance(ttl, int) or not (
+            DELIVERY_TTL_MIN <= ttl <= DELIVERY_TTL_MAX
+        ):
+            raise ValueError("ttl must be an integer in [1, 3600] seconds")
+        message_id = int(message_id)
+        now = self._now()
+        token = uuid.uuid4().hex
+        with self.mailbox._write_tx() as db:
+            held = db.execute(
+                "SELECT message_id FROM delivery_claims "
+                "WHERE worker=? AND state='active' AND expires_at > ?",
+                (worker, now),
+            ).fetchone()
+            if held is not None:
+                return None
+            candidate = db.execute(
+                "SELECT m.id AS id, m.size AS size FROM messages AS m "
+                "WHERE m.id=? "
+                "  AND NOT EXISTS ("
+                "      SELECT 1 FROM delivery_claims AS c "
+                "      WHERE c.message_id = m.id "
+                "        AND (c.state='published' "
+                "             OR (c.state='active' AND c.expires_at > ?))"
+                "  )",
+                (message_id, now),
+            ).fetchone()
+            if candidate is None:
+                return None
+            size = int(candidate["size"])
+            used_row = db.execute(
+                "SELECT COALESCE(SUM(m.size), 0) AS used "
+                "FROM delivery_claims AS c "
+                "JOIN messages AS m ON m.id = c.message_id "
+                "WHERE c.state='published' "
+                "   OR (c.state='active' AND c.expires_at > ?)",
+                (now,),
+            ).fetchone()
+            if self.byte_limit - int(used_row["used"]) < size:
+                return None
+            expires_at = now + ttl
+            db.execute(
+                "INSERT INTO delivery_claims ("
+                "message_id,worker,token,claimed_at,expires_at,state,"
+                "final_name,published_at,updated_at) "
+                "VALUES (?,?,?,?,?,'active',NULL,NULL,?) "
+                "ON CONFLICT(message_id) DO UPDATE SET "
+                "worker=excluded.worker, token=excluded.token, "
+                "claimed_at=excluded.claimed_at, expires_at=excluded.expires_at, "
                 "state='active', final_name=NULL, published_at=NULL, "
                 "updated_at=excluded.updated_at",
                 (message_id, worker, token, now, expires_at, now),

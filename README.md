@@ -84,6 +84,72 @@ so an overlapping upload can still finish; a killed producer's stale pending
 key is reclaimed as an orphan. Remote deletion/list failures raise `OSError`
 and the call is safely rerunnable.
 
+## Online disaster-recovery checkpoint and restore
+
+`checkpoint(mailbox, archive, after_cut=None)` exports one consistent metadata
+cut of a live library to a self-contained directory on independent media.
+`archive` must not yet exist (an existing target raises `FileExistsError`),
+and at most one export per library can run at a time. The cut fixes, in a
+single short SQLite transaction:
+
+- the ids, FIFO order, length and SHA-256 of every unacknowledged message;
+- the highest message id ever allocated at cut time;
+- every successful `request_id` binding with its blob key, length, digest and
+  original message id, including bindings whose message was already
+  acknowledged. Unpublished (still in-flight) requests are not exported, and
+  neither are `DeliveryPool` consumer claim tokens.
+
+Each cut payload is then streamed in 64 KiB chunks from the local directory or
+the HTTP service into the hidden staging archive and verified against the cut
+length/digest. The final directory appears only after **all** cut payloads
+verify, via an atomic no-replace rename, so an interrupted export is never
+visible under its final name. A missing, corrupt or offline body raises
+`UnreadablePayload(id)`; the archive can be used without the source library or
+payload service afterwards. The optional `after_cut()` runs after the cut is
+fixed and before the first cut body is read, with no SQLite transaction held:
+independent processes may submit, acknowledge, deliver and collect while it or
+a remote download is waiting. Acknowledgements after the cut cannot remove a
+payload the export still needs (the export registers durable
+`checkpoint_protected` rows), post-cut messages never enter the archive, and
+unprotected orphans remain collectable.
+
+If the export process is killed, its staging directory stays hidden; the next
+`collect` detects the dead owner (pid + start time), removes the staging
+directory and its protection rows, and `collect` still returns the keys it
+actually deleted. The same archive path can then be retried.
+
+`restore(archive, destination, receipts=None)` rebuilds a local `Mailbox`
+opened at `destination/queue.db` with bodies under `destination/blobs`. The
+destination must not exist; every archived body is re-verified and the
+manifest is checked for internal consistency (format, unique/ordered ids,
+digests, blob set equality), and any incomplete or inconsistent archive raises
+`ValueError` with no destination left behind.
+
+`receipts` is an optional, same-source `DeliveryPool` delivery directory kept
+quiescent during the call. For a message present in the cut, a same-id
+`<id>.msg` whose length and SHA-256 match means it was already delivered: it is
+omitted from the restored queue and never redelivered. A receipt that exists
+but does not match raises `InvalidReceipt(id)` (a `ValueError` subclass) — it
+is never silently skipped nor re-enqueued; after repairing the file the same
+destination path can be retried. Receipt names that are not standard decimal
+positive integers (`<id>.msg`, no leading zeros) are ignored as non-receipts.
+Receipts beyond the cut do not add messages or requests; they only lift the
+restored library's id lower bound. New ids are allocated above the cut's
+highest id, every archived request binding id and every well-formed receipt id
+(up to the signed 64-bit SQLite integer ceiling). Replaying an archived
+successful `request_id` — even one whose message is absent from the restored
+queue — returns its original id. Restore only reads the archive and the
+receipt directory.
+
+```python
+from blobqueue import checkpoint, restore, InvalidReceipt, UnreadablePayload
+
+archive = checkpoint(mailbox, "/media/dr/queue-2026-12-07")
+# ... source library lost ...
+restored = restore(archive, "/var/lib/blobqueue/recovered",
+                   receipts="/var/lib/downstream/deliveries")
+```
+
 Use one database and its own protected blob directory (POSIX filesystem with
 hard links for the legacy insert path). The caller coordinates ownership of
 the oldest message.
@@ -166,7 +232,9 @@ payload_bytes=131072 corrupt_read=rejected acknowledged_collected=1
 
 The DeliveryPool unit suite (validation, quota/skip/expiry, token fencing,
 restart recovery, corruption retry, remote transport and the tracemalloc
-16 MiB bound) runs with the same `unittest` discovery. A full cross-process
+16 MiB bound) and the checkpoint/restore unit suite (consistent cuts,
+post-cut acknowledgement/delivery, protection, receipts, archive integrity
+and id floors) run with the same `unittest` discovery. A full cross-process
 acceptance simulation of the 14 MiB A(10 remote)/B(12 local)/C(4 local)
 scenario - real `blobservice` subprocess, a pause-capable held-GET server,
 shared file clock, SIGKILL in `after_publish`, offline reopen and corruption
@@ -177,6 +245,17 @@ stress in `stress_reserve.py`):
 ```sh
 python3 -B /workspace/selftest/run_acceptance.py     # 36 checks, prints ACCEPTANCE OK
 python3 -B /workspace/selftest/stress_reserve.py
+```
+
+The disaster-recovery acceptance simulation (paused `after_cut` cut, real
+`blobservice` subprocess, independent worker processes for acknowledge /
+`DeliveryPool` delivery / submit-and-deliver / collect, source library
+removal, receipt-based restore, same-length corrupt receipt repair and retry,
+and SIGKILL inside the export callback with same-path re-export) lives at the
+same location:
+
+```sh
+python3 -I /workspace/selftest/run_acceptance.py     # prints ACCEPTANCE OK (checkpoint scenario)
 ```
 
 The earlier end-to-end acceptance simulation for the baseline queue (real
